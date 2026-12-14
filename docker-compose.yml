@@ -1,0 +1,11 @@
+services:
+  seo-keyword-radar:
+    build: .
+    container_name: seo-keyword-radar
+    restart: unless-stopped
+    ports:
+      - "8765:8765"
+    volumes:
+      - ./data:/app/data
+    environment:
+      - TZ=Asia/Shanghai

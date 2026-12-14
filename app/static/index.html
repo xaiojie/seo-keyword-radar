@@ -1,0 +1,484 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>SEO Keyword Radar — 全网关键词爬取与竞品对比系统</title>
+  <link rel="stylesheet" href="/static/styles.css?v=20261214b" />
+</head>
+<body>
+  <aside class="sidebar">
+    <div class="brand">
+      <div class="brand-icon">SR</div>
+      <div>
+        <div class="brand-title">SEO Keyword Radar</div>
+        <div class="brand-sub">全网词库 · 竞品审计 · 定时复测</div>
+      </div>
+    </div>
+
+    <button class="nav-item active" data-view="new-task">
+      <span>＋</span> 新建抓取任务
+    </button>
+    <button class="nav-item" data-view="dashboard">
+      <span>◈</span> 分析看板与词库
+    </button>
+    <button class="nav-item" data-view="monitors">
+      <span>↻</span> 定时复测监控
+      <span class="nav-badge" id="nav-monitor-count">0</span>
+    </button>
+    <button class="nav-item" data-view="settings">
+      <span>⚙</span> API 与系统配置
+    </button>
+
+    <div class="sidebar-history">
+      <div class="sidebar-section-title">最近抓取任务</div>
+      <div id="sidebar-task-list"></div>
+    </div>
+  </aside>
+
+  <main class="main">
+    <!-- GLOBAL CONTINUITY STATUS BAR -->
+    <div class="top-strip">
+      <div class="workflow-steps">
+        <span class="wf-step" data-wf="settings" onclick="switchView('settings')">① 配置 API</span>
+        <span class="wf-arrow">→</span>
+        <span class="wf-step active" data-wf="new-task" onclick="switchView('new-task')">② 网址与关键词抓取</span>
+        <span class="wf-arrow">→</span>
+        <span class="wf-step" data-wf="dashboard" onclick="switchView('dashboard')">③ 缺口看板 & 导 Excel</span>
+        <span class="wf-arrow">→</span>
+        <span class="wf-step" data-wf="monitors" onclick="switchView('monitors')">④ 定时复测追踪</span>
+      </div>
+      <div class="status-pills">
+        <button type="button" class="status-pill" id="pill-serp" onclick="openSettingsFromContext('serp')">
+          <span>●</span> <span id="pill-serp-text">SERP: 未配置</span>
+        </button>
+        <button type="button" class="status-pill" id="pill-llm" onclick="openSettingsFromContext('llm')">
+          <span>●</span> <span id="pill-llm-text">大模型: 规则引擎</span>
+        </button>
+      </div>
+    </div>
+
+    <!-- VIEW 1: NEW TASK -->
+    <section id="view-new-task" class="view active">
+      <div class="page-header">
+        <div>
+          <h1>新建全网 SEO 关键词抓取与竞品对比</h1>
+          <p>只需输入自有页面 URL 和 1~5 个核心大词，系统自动裂变扩词、拉取 7 大引擎下拉词、审计竞品 TDK 并输出改写方案。</p>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="preset-bar">
+          <span style="font-size:12.5px;color:#64748b;font-weight:600;">快捷示例模板：</span>
+          <button type="button" class="preset-pill" onclick="fillPreset('video')">翻译云 · 视频翻译页</button>
+          <button type="button" class="preset-pill" onclick="fillPreset('subtitle')">翻译云 · 移除字幕页</button>
+          <button type="button" class="preset-pill" onclick="fillPreset('short_drama')">短剧出海 · AI视频配音（新页规划）</button>
+        </div>
+
+        <form id="new-task-form">
+          <div class="form-grid">
+            <div class="form-group">
+              <label>任务名称</label>
+              <input type="text" id="f-name" placeholder="例如：翻译云-视频翻译页 SEO 审计" required />
+            </div>
+            <div class="form-group">
+              <label>自有目标页面 URL <span class="hint">选填；未上线新页可留空，自动进入“新页规划与竞品调研”模式</span></label>
+              <input type="url" id="f-url" placeholder="https://www.fanyiyun.com/home/video/（新页规划可留空）" />
+            </div>
+            <div class="form-group full">
+              <label>核心关键词 <span class="hint">逗号或换行分隔，支持中英文混填（系统将自动裂变软件/免费/在线/教程/API等修饰词）</span></label>
+              <textarea id="f-keywords" placeholder="视频翻译, AI视频翻译, 在线视频翻译, video translator" required></textarea>
+            </div>
+            <div class="form-group full">
+              <label>对标竞品 URL（可选） <span class="hint">每行一个网址；如果已配置 SERP API 并开启下方“自动发现竞品”，可留空</span></label>
+              <textarea id="f-competitors" placeholder="https://cn.jollytoday.com/&#10;https://www.huiyingzimu.com/&#10;https://www.heygen.com/translate"></textarea>
+            </div>
+            <div class="form-group">
+              <label>抓取语言范围</label>
+              <select id="f-lang">
+                <option value="both">中文 + 英文（全网国内+出海）</option>
+                <option value="zh">仅中文（百度/360/Bing/Google/B站/YouTube）</option>
+                <option value="en">仅英文（Google/Bing/YouTube EN）</option>
+              </select>
+            </div>
+            <div class="form-group">
+              <label>扩词深度</label>
+              <select id="f-depth">
+                <option value="fast">快速模式（~25词根，约10-20秒）</option>
+                <option value="standard" selected>标准模式（~70词根，约25-45秒，推荐）</option>
+                <option value="deep">深度模式（~110词根 + 二级递归扩词，约60-90秒）</option>
+              </select>
+            </div>
+            <div class="form-group full">
+              <div class="check-row">
+                <label class="check-item">
+                  <input type="checkbox" id="f-auto-serp" />
+                  启用 SERP API 自动发现头部竞品
+                  <span class="hint" id="serp-status-hint"></span>
+                  <a class="inline-link" style="font-size:12px;" onclick="event.preventDefault();openSettingsFromContext('serp')">去配置</a>
+                </label>
+                <label class="check-item">
+                  <input type="checkbox" id="f-auto-llm" checked />
+                  自动生成 TDK / FAQ JSON-LD 改写建议
+                  <span class="hint" id="llm-status-hint"></span>
+                  <a class="inline-link" style="font-size:12px;" onclick="event.preventDefault();openSettingsFromContext('llm')">去配置</a>
+                </label>
+              </div>
+            </div>
+          </div>
+
+          <div class="btn-group" style="margin-top:8px;">
+            <button type="submit" class="btn btn-primary" id="btn-start-crawl">🚀 开始全网爬取与对比</button>
+            <button type="button" class="btn btn-secondary" onclick="createMonitorFromForm()">↻ 同时加入每周定时监控</button>
+          </div>
+        </form>
+      </div>
+    </section>
+
+    <!-- VIEW 2: DASHBOARD & RESULTS -->
+    <section id="view-dashboard" class="view">
+      <div class="page-header">
+        <div>
+          <h1 id="dash-title">分析看板与词库</h1>
+          <p id="dash-subtitle">在左侧选择历史任务，或新建一个抓取任务。</p>
+        </div>
+        <div class="btn-group" id="dash-actions" style="display:none;">
+          <button class="btn btn-success" onclick="exportCurrentExcel()">⬇ 导出 Excel</button>
+          <button class="btn btn-primary btn-sm" onclick="rerunCurrentTask()">▶ 再次复测</button>
+          <button class="btn btn-secondary btn-sm" onclick="convertCurrentToMonitor()">↻ 设为定时监控</button>
+          <button class="btn btn-secondary btn-sm" onclick="regenCurrentAdvice()">✦ 重新生成 AI 建议</button>
+          <button class="btn btn-danger btn-sm" onclick="deleteCurrentTask()">删除</button>
+        </div>
+      </div>
+
+      <div id="dash-progress" class="progress-box" style="display:none;">
+        <div class="progress-top">
+          <span id="prog-msg">正在启动任务...</span>
+          <span id="prog-pct">0%</span>
+        </div>
+        <div class="progress-track">
+          <div class="progress-fill" id="prog-fill" style="width:0%"></div>
+        </div>
+      </div>
+
+      <div id="dash-empty" class="card empty-state">
+        <h3>暂无选中的任务</h3>
+        <p style="margin-bottom:14px;">请点击下方按钮快速新建抓取任务，或在左侧任务列表中选择已有记录。</p>
+        <button class="btn btn-primary" onclick="switchView('new-task')">＋ 去新建抓取任务</button>
+      </div>
+
+      <div id="dash-body" style="display:none;">
+        <div class="kpi-grid">
+          <div class="kpi-card">
+            <div class="kpi-label">全网有效词库</div>
+            <div class="kpi-value" id="kpi-total">0</div>
+            <div class="kpi-sub" id="kpi-lang-split">中文 0 / 英文 0</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">Top 50 高热词覆盖率</div>
+            <div class="kpi-value" id="kpi-top50">0%</div>
+            <div class="kpi-sub" id="kpi-top50-sub">精确/拆分覆盖 0/50</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">P0 高优缺失词</div>
+            <div class="kpi-value" style="color:var(--red);" id="kpi-p0">0</div>
+            <div class="kpi-sub" id="kpi-p1">P1 重点优化 0 词</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">自有页技术 SEO 分</div>
+            <div class="kpi-value" style="color:var(--primary);" id="kpi-tech">0</div>
+            <div class="kpi-sub" id="kpi-bodylen">正文 0 字符</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">竞品审计成功</div>
+            <div class="kpi-value" id="kpi-pages">0/0</div>
+            <div class="kpi-sub" id="kpi-serp-note">HTTP 200 有效页</div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-title">搜索意图分布（主市场词池）</div>
+          <div id="intent-bars" class="intent-grid"></div>
+        </div>
+
+        <div class="card">
+          <div class="tabs">
+            <button class="tab-btn active" data-tab="tab-keywords">全网关键词与覆盖缺口</button>
+            <button class="tab-btn" data-tab="tab-audits">自有站 vs 竞品 TDK 审计</button>
+            <button class="tab-btn" data-tab="tab-advice">TDK / FAQ 改写与内容排期</button>
+          </div>
+
+          <!-- TAB 1: KEYWORDS -->
+          <div id="tab-keywords" class="tab-panel active">
+            <div class="filter-bar">
+              <input type="text" id="kw-search" placeholder="搜索关键词..." oninput="debouncedLoadKeywords()" />
+              <select id="kw-lang" onchange="loadKeywords()">
+                <option value="all">全部语言</option>
+                <option value="zh">仅中文</option>
+                <option value="en">仅英文</option>
+              </select>
+              <select id="kw-priority" onchange="loadKeywords()">
+                <option value="all">全部优先级</option>
+                <option value="P0-高优补齐">P0-高优补齐</option>
+                <option value="P1-重点优化">P1-重点优化</option>
+                <option value="P2-长尾布局">P2-长尾布局</option>
+                <option value="已覆盖-巩固排名">已覆盖-巩固排名</option>
+              </select>
+              <select id="kw-cov" onchange="loadKeywords()">
+                <option value="all">全部覆盖状态</option>
+                <option value="完全缺失(Gap)">完全缺失(Gap)</option>
+                <option value="TDK/标题精确覆盖">TDK/标题精确覆盖</option>
+                <option value="仅正文精确提及">仅正文精确提及</option>
+                <option value="TDK拆分覆盖">TDK拆分覆盖</option>
+                <option value="正文拆分覆盖">正文拆分覆盖</option>
+              </select>
+              <select id="kw-intent" onchange="loadKeywords()">
+                <option value="all">全部意图</option>
+                <option value="工具选型/商业转化">工具选型/商业转化</option>
+                <option value="免费/在线诉求">免费/在线诉求</option>
+                <option value="问答/教程意图">问答/教程意图</option>
+                <option value="特定语种/双语">特定语种/双语</option>
+                <option value="垂直场景/出海B端">垂直场景/出海B端</option>
+                <option value="核心技术/细分功能">核心技术/细分功能</option>
+                <option value="核心泛词">核心泛词</option>
+                <option value="含平台/竞品/生态词">含平台/竞品/生态词</option>
+              </select>
+              <button type="button" class="btn btn-secondary btn-sm" onclick="copyTopP0Keywords()">📋 复制前20个 P0 缺口词</button>
+              <span id="kw-total-label" style="font-size:12.5px;color:var(--text-muted);">共 0 条</span>
+            </div>
+
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>#</th>
+                    <th>关键词</th>
+                    <th>语言</th>
+                    <th>热度分</th>
+                    <th>引擎数</th>
+                    <th>最高排名</th>
+                    <th>核心搜索意图</th>
+                    <th>自有站覆盖状态</th>
+                    <th>竞品TDK命中</th>
+                    <th>优先级</th>
+                    <th>来源引擎</th>
+                  </tr>
+                </thead>
+                <tbody id="kw-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <!-- TAB 2: AUDITS -->
+          <div id="tab-audits" class="tab-panel">
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>站点名称</th>
+                    <th>来源</th>
+                    <th>状态</th>
+                    <th>技术分</th>
+                    <th>Title</th>
+                    <th>Meta Keywords</th>
+                    <th>H1</th>
+                    <th>Schema 结构化数据</th>
+                    <th>Hreflang</th>
+                    <th>正文字符</th>
+                  </tr>
+                </thead>
+                <tbody id="audit-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <!-- TAB 3: ADVICE -->
+          <div id="tab-advice" class="tab-panel">
+            <div id="advice-container"></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- VIEW 3: MONITORS -->
+    <section id="view-monitors" class="view">
+      <div class="page-header">
+        <div>
+          <h1>定时复测监控与覆盖率变化趋势</h1>
+          <p>按天或按周自动重跑核心词与页面审计，点击趋势中的任意任务编号可直达详情看板，或一键对比两期增量变化。</p>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-title">新建定时监控计划</div>
+        <form id="new-monitor-form">
+          <div class="form-grid">
+            <div class="form-group">
+              <label>监控名称</label>
+              <input type="text" id="m-name" placeholder="例如：翻译云-视频去字幕周度监控" required />
+            </div>
+            <div class="form-group">
+              <label>自有页面 URL</label>
+              <input type="url" id="m-url" placeholder="https://www.fanyiyun.com/home/video/remove-subtitle/" required />
+            </div>
+            <div class="form-group">
+              <label>核心关键词（逗号分隔）</label>
+              <input type="text" id="m-keywords" placeholder="视频去字幕, 去除视频字幕, AI去字幕, remove subtitles from video" required />
+            </div>
+            <div class="form-group">
+              <label>复测周期</label>
+              <select id="m-interval">
+                <option value="24">每 24 小时（每日复测）</option>
+                <option value="72">每 3 天</option>
+                <option value="168" selected>每 7 天（每周复测，推荐）</option>
+                <option value="336">每 14 天</option>
+              </select>
+            </div>
+            <div class="form-group full">
+              <label>对标竞品 URL（可选，每行一个）</label>
+              <textarea id="m-competitors" style="min-height:56px;" placeholder="https://www.550wai.cn/&#10;https://cn.jollytoday.com/"></textarea>
+            </div>
+            <div class="form-group full">
+              <div class="check-row">
+                <label class="check-item"><input type="checkbox" id="m-auto-serp" /> 自动 SERP 发现竞品</label>
+                <label class="check-item"><input type="checkbox" id="m-auto-llm" checked /> 自动生成优化建议</label>
+                <label class="check-item"><input type="checkbox" id="m-run-now" checked /> 创建后立即执行首次基线采样</label>
+              </div>
+            </div>
+          </div>
+          <button type="submit" class="btn btn-primary" style="margin-top:8px;">＋ 创建定时监控</button>
+        </form>
+      </div>
+
+      <div id="monitor-list"></div>
+      <div id="diff-modal-box" class="card" style="display:none;"></div>
+    </section>
+
+    <!-- VIEW 4: SETTINGS -->
+    <section id="view-settings" class="view">
+      <div class="page-header">
+        <div>
+          <h1>API 与系统配置</h1>
+          <p>选择预设供应商并粘贴密钥，系统自动拉取可用模型列表；所有配置仅保存在本地 SQLite。</p>
+        </div>
+      </div>
+
+      <div id="settings-return-bar" class="return-bar" style="display:none;">
+        <span id="settings-return-msg">配置保存后可直接返回继续操作</span>
+        <div class="btn-group">
+          <button type="button" class="btn btn-success btn-sm" id="btn-return-action" onclick="handleReturnAfterSettings()">← 返回继续</button>
+        </div>
+      </div>
+
+      <form id="settings-form">
+        <!-- 1. LLM PROVIDER (Preset + Auto-Fetch Models) -->
+        <div class="card" id="card-llm-settings">
+          <div class="card-title">
+            <span>1. 大模型供应商配置（选供应商 + 填密钥，自动拉取模型）</span>
+            <label class="check-item" style="font-size:13px;">
+              <input type="checkbox" id="s-llm-enabled" />
+              启用大模型深度改写
+            </label>
+          </div>
+          <div class="form-grid">
+            <div class="form-group">
+              <label>模型供应商 <span class="hint" id="s-llm-doc-hint">已内置接口地址</span></label>
+              <select id="s-llm-provider" onchange="onProviderChange()"></select>
+            </div>
+            <div class="form-group">
+              <label>API Key（密钥） <span class="hint">输入或粘贴后将自动拉取可用模型</span></label>
+              <input type="password" id="s-llm-key" placeholder="sk-..." oninput="debouncedAutoFetchModels()" />
+            </div>
+
+            <div class="form-group full" id="s-llm-custom-url-wrap" style="display:none;">
+              <label>自定义 API Base URL <span class="hint">需兼容 OpenAI /v1/models 与 /v1/chat/completions</span></label>
+              <input type="url" id="s-llm-url" placeholder="https://your-proxy.example.com/v1" onblur="debouncedAutoFetchModels()" />
+            </div>
+
+            <div class="form-group full">
+              <label>
+                选择模型
+                <span class="hint" id="s-llm-fetch-status">输入密钥后自动拉取最新模型列表</span>
+              </label>
+              <div class="input-row">
+                <select id="s-llm-model-select" onchange="onModelSelectChange()"></select>
+                <button type="button" class="btn btn-secondary" id="btn-fetch-models" onclick="fetchModelsNow()">↻ 拉取模型</button>
+              </div>
+              <input type="text" id="s-llm-model-custom" placeholder="输入自定义模型 ID（如火山方舟接入点 ep-...）" style="display:none;margin-top:8px;" />
+            </div>
+          </div>
+
+          <div class="btn-group" style="margin-top:4px;">
+            <button type="button" class="btn btn-secondary btn-sm" onclick="testLlm()">⚡ 测试所选模型连通性</button>
+            <span id="llm-test-result" style="font-size:12.5px;color:var(--text-muted);"></span>
+          </div>
+        </div>
+
+        <!-- 2. SERP API -->
+        <div class="card" id="card-serp-settings">
+          <div class="card-title">2. SERP 搜索 API（支持同时保存博查与 Serper，智能双引擎合并发现竞品）</div>
+          <div class="form-grid">
+            <div class="form-group">
+              <label>当前启用的 SERP 模式</label>
+              <select id="s-serp-provider" onchange="onSerpProviderChange()">
+                <option value="auto_dual">智能双引擎：博查(国内) + Serper(Google) 合并去重（推荐）</option>
+                <option value="bocha">仅博查 AI Search（bochaai.com，国内中文）</option>
+                <option value="serper">仅 Serper.dev（serper.dev，Google 全球）</option>
+                <option value="serpapi">SerpApi · Google 搜索（serpapi.com）</option>
+                <option value="serpapi_baidu">SerpApi · 百度搜索（serpapi.com）</option>
+                <option value="tavily">Tavily Search（tavily.com）</option>
+                <option value="none">暂不启用（仅用手动填写的竞品URL）</option>
+              </select>
+            </div>
+            <div class="form-group">
+              <label>单次最多自动发现竞品数</label>
+              <input type="number" id="s-serp-max" min="3" max="20" value="8" />
+            </div>
+            <div class="form-group">
+              <label>博查 AI Search Key <span class="hint">国内中文竞品</span></label>
+              <input type="password" id="s-serp-key-bocha" placeholder="sk-..." />
+            </div>
+            <div class="form-group">
+              <label>Serper.dev Key <span class="hint">Google 全球竞品</span></label>
+              <input type="password" id="s-serp-key-serper" placeholder="输入 Serper.dev API Key" />
+            </div>
+            <div class="form-group full" id="s-serp-other-wrap" style="display:none;">
+              <label id="s-serp-other-label">其他服务商 API Key</label>
+              <input type="password" id="s-serp-key-other" placeholder="输入所选服务商的 API Key" />
+            </div>
+          </div>
+          <div class="btn-group">
+            <button type="button" class="btn btn-secondary btn-sm" onclick="testSerp()">⚡ 测试当前模式连通性</button>
+            <button type="button" class="btn btn-secondary btn-sm" onclick="testSerp('bocha')">测博查</button>
+            <button type="button" class="btn btn-secondary btn-sm" onclick="testSerp('serper')">测 Serper</button>
+            <span id="serp-test-result" style="font-size:12.5px;color:var(--text-muted);"></span>
+          </div>
+        </div>
+
+        <!-- 3. DEFAULT ENGINES -->
+        <div class="card">
+          <div class="card-title">3. 默认抓取下拉词引擎</div>
+          <div class="form-grid">
+            <div class="form-group">
+              <label>中文下拉引擎（逗号分隔）</label>
+              <input type="text" id="s-eng-zh" />
+            </div>
+            <div class="form-group">
+              <label>英文下拉引擎（逗号分隔）</label>
+              <input type="text" id="s-eng-en" />
+            </div>
+          </div>
+        </div>
+
+        <div class="btn-group">
+          <button type="submit" class="btn btn-primary">💾 保存全部配置</button>
+          <button type="button" class="btn btn-secondary" onclick="switchView('new-task')">→ 去新建抓取任务</button>
+        </div>
+      </form>
+    </section>
+  </main>
+
+  <div id="toast" class="toast"></div>
+  <script src="/static/app.js?v=20261214c"></script>
+</body>
+</html>

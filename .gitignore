@@ -1,0 +1,30 @@
+# Python virtual environment & bytecode
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+
+# Local SQLite database & runtime data (contains user API keys - NEVER commit!)
+data/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+
+# Environment & secrets
+.env
+.env.*
+
+# Exported reports & logs
+*.xlsx
+*.csv
+*.log
+
+# OS / IDE files
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
