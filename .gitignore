@@ -17,6 +17,7 @@ data/
 # Environment & secrets
 .env
 .env.*
+docker-compose.override.yml
 
 # Exported reports & logs
 *.xlsx

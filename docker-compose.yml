@@ -4,7 +4,7 @@ services:
     container_name: seo-keyword-radar
     restart: unless-stopped
     ports:
-      - "8765:8765"
+      - "${APP_BIND_HOST:-0.0.0.0}:${APP_PORT:-8765}:8765"
     volumes:
       - ./data:/app/data
     environment:

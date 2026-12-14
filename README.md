@@ -83,6 +83,33 @@ docker compose up -d --build
 
 部署完成后访问 `http://<服务器IP>:8765`，所有历史任务与配置持久化在 `./data/seo_radar.db`。
 
+### 方式三：Linux 服务器一键部署脚本（支持自定义端口 / 可选 Nginx 反代与 HTTPS）
+
+```bash
+git clone https://github.com/xaiojie/seo-keyword-radar.git
+cd seo-keyword-radar
+chmod +x deploy.sh
+
+# 交互式向导（依次选择 Docker/Python、端口、是否配 Nginx 域名、是否签 HTTPS）
+sudo ./deploy.sh
+```
+
+也支持命令行静默一键执行：
+
+```bash
+# 仅启动服务（不配置 Nginx 和 HTTPS），指定 9000 端口
+sudo ./deploy.sh --mode docker --port 9000 --nginx n --non-interactive
+
+# Docker + Nginx 反代（纯 HTTP，不签 HTTPS）
+sudo ./deploy.sh --mode docker --port 8765 --nginx y --domain seo.example.com --https none --non-interactive
+
+# Docker + Nginx 反代 + Let's Encrypt 自动签发正式 HTTPS 证书
+sudo ./deploy.sh --mode docker --port 8765 --nginx y --domain seo.example.com --https letsencrypt --email ops@example.com --non-interactive
+
+# 卸载服务与 Nginx 配置（自动保留 ./data 数据库）
+sudo ./deploy.sh --uninstall
+```
+
 ---
 
 ## 使用流程
