@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>SEO Keyword Radar — 全网关键词爬取与竞品对比系统</title>
-  <link rel="stylesheet" href="/static/styles.css?v=20261214b" />
+  <link rel="stylesheet" href="/static/styles.css?v=20261217c" />
 </head>
 <body>
   <aside class="sidebar">
@@ -21,6 +21,10 @@
     </button>
     <button class="nav-item" data-view="dashboard">
       <span>◈</span> 分析看板与词库
+    </button>
+    <button class="nav-item" data-view="site-audit">
+      <span>🗂</span> 全站词库管理
+      <span class="nav-badge" id="nav-site-kw-count">0</span>
     </button>
     <button class="nav-item" data-view="monitors">
       <span>↻</span> 定时复测监控
@@ -47,6 +51,8 @@
         <span class="wf-step" data-wf="dashboard" onclick="switchView('dashboard')">③ 缺口看板 & 导 Excel</span>
         <span class="wf-arrow">→</span>
         <span class="wf-step" data-wf="monitors" onclick="switchView('monitors')">④ 定时复测追踪</span>
+        <span class="wf-arrow">|</span>
+        <span class="wf-step" data-wf="site-audit" onclick="switchView('site-audit')">🗂 全站词库归类</span>
       </div>
       <div class="status-pills">
         <button type="button" class="status-pill" id="pill-serp" onclick="openSettingsFromContext('serp')">
@@ -300,6 +306,250 @@
       </div>
     </section>
 
+    <!-- VIEW 2.5: SITE-WIDE SEO KEYWORD INVENTORY -->
+    <section id="view-site-audit" class="view">
+      <div class="page-header">
+        <div>
+          <h1>全站 SEO 关键词扫描与归类管理</h1>
+          <p>自动解析站点 Sitemap 与站内导航，全量提取所有页面的 Meta Keywords / Title / H1 关键词，按业务大类自动归类并支持在线调整分类、状态、备注与 Excel 导出。</p>
+        </div>
+        <div class="btn-group" id="site-actions" style="display:none;">
+          <select id="site-scan-select" onchange="onSelectSiteScan()" style="width:auto;min-width:210px;padding:7px 10px;font-size:13px;"></select>
+          <button type="button" class="btn btn-primary btn-sm" onclick="openAddSiteKwModal()">＋ 手动新增词</button>
+          <button type="button" class="btn btn-success btn-sm" onclick="exportSiteScanExcel()">⬇ 导出归类 Excel</button>
+          <button type="button" class="btn btn-danger btn-sm" onclick="deleteCurrentSiteScan()">删除快照</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <form id="site-scan-form" class="scan-bar">
+          <input type="url" id="site-scan-url" value="https://www.fanyiyun.com/" placeholder="输入主站网址，例如 https://www.fanyiyun.com/" required />
+          <select id="site-scan-max">
+            <option value="1200" selected>全量扫描（最多 1200 页）</option>
+            <option value="400">标准扫描（最多 400 页）</option>
+            <option value="120">快速抽检（最多 120 页）</option>
+          </select>
+          <button type="submit" class="btn btn-primary" id="btn-start-site-scan">🔍 扫描全站 SEO 关键词</button>
+        </form>
+      </div>
+
+      <div id="site-scan-progress" class="progress-box" style="display:none;">
+        <div class="progress-top">
+          <span id="site-prog-msg">准备启动全站扫描...</span>
+          <span id="site-prog-pct">0%</span>
+        </div>
+        <div class="progress-track">
+          <div class="progress-fill" id="site-prog-fill" style="width:0%"></div>
+        </div>
+      </div>
+
+      <div id="site-empty" class="card empty-state">
+        <h3>尚未执行全站 SEO 关键词扫描</h3>
+        <p style="margin-bottom:14px;">点击上方「扫描全站 SEO 关键词」，系统将在十几秒内扫完全站页面并自动完成业务归类。</p>
+      </div>
+
+      <div id="site-body" style="display:none;">
+        <div class="kpi-grid" style="grid-template-columns: repeat(4, 1fr);">
+          <div class="kpi-card">
+            <div class="kpi-label">已扫描有效页面</div>
+            <div class="kpi-value" id="site-kpi-pages">0</div>
+            <div class="kpi-sub" id="site-kpi-pages-sub">Sitemap 发现 0 页</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">全站去重 SEO 关键词</div>
+            <div class="kpi-value" style="color:var(--primary);" id="site-kpi-kws">0</div>
+            <div class="kpi-sub" id="site-kpi-kws-sub">核心大词 0 · 功能词 0</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">业务归类大类数</div>
+            <div class="kpi-value" style="color:var(--green);" id="site-kpi-cats">0</div>
+            <div class="kpi-sub" id="site-kpi-cats-sub">支持自定义分类与批量调整</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">SEO 体检待优化页</div>
+            <div class="kpi-value" style="color:var(--amber);" id="site-kpi-issues">0</div>
+            <div class="kpi-sub" id="site-kpi-issues-sub">缺Meta / 缺H1 / 重复Title / 死链</div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-title">
+            <span>业务分类归档看板（点选分类即可联动筛选下方词库、页面体检与一键优化建议）</span>
+            <span id="site-scan-meta" style="font-size:12px;font-weight:500;color:var(--text-muted);"></span>
+          </div>
+          <div id="site-cat-grid" class="cat-grid"></div>
+
+          <!-- ONE-CLICK CATEGORY OPTIMIZATION CTA (Synced to selected card above, no duplicate dropdown) -->
+          <div class="opt-cta-bar" id="opt-cta-bar">
+            <div class="opt-cta-left">
+              <strong id="opt-cta-title">✦ 请先在上方点选一个业务分类，即可一键生成「旧词 → 新词」替换建议</strong>
+              <small id="opt-cta-desc">系统将自动对比全网百度/Bing/360 真实热搜词 + 调用大模型，输出可直接照改的替换清单与逐页新标题。</small>
+            </div>
+            <div class="btn-group">
+              <button type="button" class="btn btn-primary" id="btn-run-cat-opt" onclick="generateCategoryOptimization(false)">✦ 一键生成优化替换建议</button>
+              <button type="button" class="btn btn-secondary btn-sm" id="btn-regen-cat-opt" style="display:none;" onclick="generateCategoryOptimization(true)">↻ 重新生成</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="card" id="site-tabs-card">
+          <div class="tabs">
+            <button type="button" class="tab-btn active" data-tab="tab-site-keywords">全站 SEO 关键词归类库</button>
+            <button type="button" class="tab-btn" data-tab="tab-site-pages">全站页面 TDK 与 SEO 体检</button>
+            <button type="button" class="tab-btn" data-tab="tab-site-optimize">✦ 分类优化与替换建议</button>
+          </div>
+
+          <!-- SITE TAB 1: KEYWORDS -->
+          <div id="tab-site-keywords" class="tab-panel active">
+            <!-- Single SEO Keyword Type Filter Strip (scoped to selected business category) -->
+            <div style="font-size:12px;color:var(--text-muted);font-weight:600;margin-bottom:6px;">
+              按 SEO 词型筛选（大白话分类，数字随上方所选业务分类实时变化）：
+            </div>
+            <div id="site-type-strip" class="seo-type-strip" style="margin-top:0;padding-top:0;border-top:none;margin-bottom:12px;"></div>
+
+            <div class="filter-bar">
+              <input type="text" id="sk-search" placeholder="搜索关键词、URL、子类或备注..." oninput="debouncedLoadSiteKeywords()" />
+              <select id="sk-source" onchange="loadSiteKeywords(0)">
+                <option value="all">全部提取来源</option>
+                <option value="meta_kw">Meta Keywords</option>
+                <option value="title">Title 标题</option>
+                <option value="h1">H1 主标题</option>
+                <option value="manual">手动新增</option>
+              </select>
+              <select id="sk-status" onchange="loadSiteKeywords(0)">
+                <option value="all">全部管理状态</option>
+                <option value="已布局">已布局</option>
+                <option value="需重点优化">需重点优化</option>
+                <option value="仅标题/H1未填Meta">仅标题/H1未填Meta</option>
+                <option value="疑似重复/泛用">疑似重复/泛用</option>
+                <option value="规划待上线">规划待上线</option>
+                <option value="已忽略">已忽略</option>
+              </select>
+              <select id="sk-sort" onchange="loadSiteKeywords(0)">
+                <option value="default">默认排序（核心词优先）</option>
+                <option value="pages_desc">按分布页面数从高到低</option>
+                <option value="keyword_asc">按关键词字母/拼音</option>
+                <option value="updated_desc">按最近编辑/新增</option>
+              </select>
+              <button type="button" class="btn btn-secondary btn-sm" onclick="copyFilteredSiteKeywords()">📋 复制当前页词</button>
+              <span id="sk-total-label" style="font-size:12.5px;color:var(--text-muted);">共 0 条</span>
+            </div>
+
+            <div id="site-kw-batch-bar" class="batch-bar">
+              <strong id="sk-selected-count">已选 0 项</strong>
+              <select id="sk-batch-cat"></select>
+              <input type="text" id="sk-batch-custom-cat" placeholder="或输入新分类名" style="width:130px;" />
+              <button type="button" class="btn btn-secondary btn-sm" onclick="applyBatchSiteKw('category')">批量移分类</button>
+              <select id="sk-batch-priority">
+                <option value="">改 SEO 词型...</option>
+                <option value="核心大词">核心大词</option>
+                <option value="业务功能词">业务功能词</option>
+                <option value="场景/行业词">场景/行业词</option>
+                <option value="品牌词">品牌词</option>
+                <option value="语种长尾词">语种长尾词</option>
+                <option value="问答/教程词">问答/教程词</option>
+                <option value="泛用/待清理词">泛用/待清理词</option>
+              </select>
+              <select id="sk-batch-status">
+                <option value="">改状态...</option>
+                <option value="已布局">已布局</option>
+                <option value="需重点优化">需重点优化</option>
+                <option value="仅标题/H1未填Meta">仅标题/H1未填Meta</option>
+                <option value="疑似重复/泛用">疑似重复/泛用</option>
+                <option value="规划待上线">规划待上线</option>
+                <option value="已忽略">已忽略</option>
+              </select>
+              <button type="button" class="btn btn-secondary btn-sm" onclick="applyBatchSiteKw('meta')">应用词级/状态</button>
+              <button type="button" class="btn btn-primary btn-sm" onclick="sendSelectedSiteKwsToNewTask()">🚀 送去竞品抓取</button>
+              <button type="button" class="btn btn-danger btn-sm" onclick="applyBatchSiteKw('delete')">批量删除</button>
+            </div>
+
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th style="width:34px;"><input type="checkbox" id="sk-check-all" onchange="toggleAllSiteKwChecks(this.checked)" /></th>
+                    <th>SEO 关键词</th>
+                    <th>业务大类（可改）</th>
+                    <th>细分场景</th>
+                    <th>词级（可改）</th>
+                    <th>管理状态（可改）</th>
+                    <th>提取来源</th>
+                    <th>分布页面</th>
+                    <th>备注</th>
+                    <th>操作</th>
+                  </tr>
+                </thead>
+                <tbody id="sk-tbody"></tbody>
+              </table>
+            </div>
+
+            <div class="pager-bar">
+              <span id="sk-pager-info">第 1 页</span>
+              <div class="btn-group">
+                <button type="button" class="btn btn-secondary btn-sm" id="sk-prev-btn" onclick="pageSiteKeywords(-1)">← 上一页</button>
+                <button type="button" class="btn btn-secondary btn-sm" id="sk-next-btn" onclick="pageSiteKeywords(1)">下一页 →</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- SITE TAB 2: PAGES -->
+          <div id="tab-site-pages" class="tab-panel">
+            <div class="filter-bar">
+              <input type="text" id="sp-search" placeholder="搜索 URL、Title、Meta 关键词或 H1..." oninput="debouncedLoadSitePages()" />
+              <select id="sp-issue" onchange="loadSitePages(0)">
+                <option value="all">全部页面</option>
+                <option value="any_issue">仅看有 SEO 问题页</option>
+                <option value="healthy">仅看体检健康页</option>
+                <option value="缺Meta关键词">缺 Meta 关键词</option>
+                <option value="缺H1">缺 H1 标题</option>
+                <option value="缺Description">缺 Description</option>
+                <option value="Title重复">Title 重复</option>
+                <option value="非200死链">非 200 / 死链</option>
+              </select>
+              <span id="sp-total-label" style="font-size:12.5px;color:var(--text-muted);">共 0 页</span>
+            </div>
+
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>业务大类 / 子类</th>
+                    <th>页面 URL</th>
+                    <th>状态</th>
+                    <th>Title</th>
+                    <th>Meta Keywords</th>
+                    <th>H1</th>
+                    <th>SEO 体检</th>
+                    <th>操作</th>
+                  </tr>
+                </thead>
+                <tbody id="sp-tbody"></tbody>
+              </table>
+            </div>
+
+            <div class="pager-bar">
+              <span id="sp-pager-info">第 1 页</span>
+              <div class="btn-group">
+                <button type="button" class="btn btn-secondary btn-sm" id="sp-prev-btn" onclick="pageSitePages(-1)">← 上一页</button>
+                <button type="button" class="btn btn-secondary btn-sm" id="sp-next-btn" onclick="pageSitePages(1)">下一页 →</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- SITE TAB 3: ONE-CLICK CATEGORY OPTIMIZATION & REPLACEMENT SUGGESTIONS -->
+          <div id="tab-site-optimize" class="tab-panel">
+            <div id="site-opt-container">
+              <div class="empty-state">
+                <h3>选择一个业务分类，点击上方「✦ 一键生成优化替换建议」</h3>
+                <p>系统将自动拉取百度/Bing/360 真实热搜词并调用大模型，输出可直接照改的「旧词换新词清单」「缺失高价值词」与「逐页 TDK 修改前后对照表」。</p>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
     <!-- VIEW 3: MONITORS -->
     <section id="view-monitors" class="view">
       <div class="page-header">
@@ -478,7 +728,81 @@
     </section>
   </main>
 
+  <!-- MODAL: KEYWORD URL DISTRIBUTION -->
+  <div id="site-urls-modal" class="modal-backdrop" onclick="if(event.target===this)closeModal('site-urls-modal')">
+    <div class="modal-box">
+      <div class="modal-head">
+        <span id="site-urls-modal-title">关键词分布页面</span>
+        <button type="button" class="modal-close" onclick="closeModal('site-urls-modal')">×</button>
+      </div>
+      <div class="modal-body" id="site-urls-modal-body"></div>
+    </div>
+  </div>
+
+  <!-- MODAL: ADD MANUAL SITE KEYWORD -->
+  <div id="site-add-kw-modal" class="modal-backdrop" onclick="if(event.target===this)closeModal('site-add-kw-modal')">
+    <div class="modal-box" style="max-width:520px;">
+      <div class="modal-head">
+        <span>手动新增 / 规划 SEO 关键词</span>
+        <button type="button" class="modal-close" onclick="closeModal('site-add-kw-modal')">×</button>
+      </div>
+      <div class="modal-body">
+        <form id="site-add-kw-form">
+          <div class="form-grid" style="grid-template-columns:1fr;">
+            <div class="form-group">
+              <label>关键词</label>
+              <input type="text" id="add-sk-kw" placeholder="例如：AI短剧去字幕配音" required />
+            </div>
+            <div class="form-group">
+              <label>归属业务大类（可从列表选，或直接填新分类）</label>
+              <input type="text" id="add-sk-cat" list="site-cat-datalist" placeholder="视频翻译与AI视频" required />
+              <datalist id="site-cat-datalist"></datalist>
+            </div>
+            <div class="form-group">
+              <label>细分场景 / 子类</label>
+              <input type="text" id="add-sk-sub" placeholder="例如：短剧出海" />
+            </div>
+            <div class="form-group" style="display:grid;grid-template-columns:1fr 1fr;gap:10px;">
+              <div>
+                <label>词级类型</label>
+                <select id="add-sk-prio">
+                  <option value="业务功能词">业务功能词（高转化）</option>
+                  <option value="核心大词">核心大词</option>
+                  <option value="场景/行业词">场景/行业词</option>
+                  <option value="品牌词">品牌词</option>
+                  <option value="语种长尾词">语种长尾词</option>
+                  <option value="问答/教程词">问答/教程词</option>
+                  <option value="泛用/待清理词">泛用/待清理词</option>
+                </select>
+              </div>
+              <div>
+                <label>管理状态</label>
+                <select id="add-sk-status">
+                  <option value="规划待上线">规划待上线</option>
+                  <option value="需重点优化">需重点优化</option>
+                  <option value="已布局">已布局</option>
+                </select>
+              </div>
+            </div>
+            <div class="form-group">
+              <label>目标承载页 URL（可选）</label>
+              <input type="url" id="add-sk-url" placeholder="https://www.fanyiyun.com/home/video/" />
+            </div>
+            <div class="form-group">
+              <label>备注</label>
+              <input type="text" id="add-sk-notes" placeholder="例如：Q1 重点补齐词" />
+            </div>
+          </div>
+          <div class="btn-group" style="margin-top:12px;">
+            <button type="submit" class="btn btn-primary">保存关键词</button>
+            <button type="button" class="btn btn-secondary" onclick="closeModal('site-add-kw-modal')">取消</button>
+          </div>
+        </form>
+      </div>
+    </div>
+  </div>
+
   <div id="toast" class="toast"></div>
-  <script src="/static/app.js?v=20261214c"></script>
+  <script src="/static/app.js?v=20261217c"></script>
 </body>
 </html>

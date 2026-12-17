@@ -276,6 +276,25 @@ async def fetch_provider_models(
     }
 
 
+def _parse_llm_json(raw_text: str) -> Dict[str, Any]:
+    # 1. Strip <think>...</think> blocks emitted by reasoning models
+    txt = re.sub(r"<think>.*?</think>", "", raw_text, flags=re.S | re.I).strip()
+    # 2. Strip markdown code fences
+    txt = re.sub(r"^```(?:json)?\s*", "", txt, flags=re.I)
+    txt = re.sub(r"\s*```$", "", txt)
+    m = re.search(r"\{.*\}", txt, re.S)
+    if not m:
+        raise ValueError("LLM 未返回有效 JSON 结构")
+    cand = m.group(0)
+    # 3. Direct parse (strict=False allows raw newlines inside strings)
+    try:
+        return json.loads(cand, strict=False)
+    except json.JSONDecodeError:
+        # 4. Repair trailing commas before } or ] and retry
+        repaired = re.sub(r",\s*([}\]])", r"\1", cand)
+        return json.loads(repaired, strict=False)
+
+
 def build_faq_jsonld(faq_items: List[Dict[str, str]]) -> str:
     obj = {
         "@context": "https://schema.org",
@@ -472,24 +491,6 @@ async def generate_llm_advice(
   ],
   "quick_wins": ["4-5条按优先级排列的页面技术与内容整改动作"]
 }}"""
-
-    def _parse_llm_json(raw_text: str) -> Dict[str, Any]:
-        # 1. Strip <think>...</think> blocks emitted by reasoning models
-        txt = re.sub(r"<think>.*?</think>", "", raw_text, flags=re.S | re.I).strip()
-        # 2. Strip markdown code fences
-        txt = re.sub(r"^```(?:json)?\s*", "", txt, flags=re.I)
-        txt = re.sub(r"\s*```$", "", txt)
-        m = re.search(r"\{.*\}", txt, re.S)
-        if not m:
-            raise ValueError("LLM 未返回有效 JSON 结构")
-        cand = m.group(0)
-        # 3. Direct parse (strict=False allows raw newlines inside strings)
-        try:
-            return json.loads(cand, strict=False)
-        except json.JSONDecodeError:
-            # 4. Repair trailing commas before } or ] and retry
-            repaired = re.sub(r",\s*([}\]])", r"\1", cand)
-            return json.loads(repaired, strict=False)
 
     try:
         headers = {"Content-Type": "application/json"}

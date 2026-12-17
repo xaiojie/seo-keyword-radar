@@ -144,6 +144,80 @@ def init_db() -> None:
             );
 
             CREATE INDEX IF NOT EXISTS idx_audit_task ON page_audits(task_id, is_own DESC);
+
+            CREATE TABLE IF NOT EXISTS site_scans (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                site_url TEXT NOT NULL,
+                domain TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'queued',
+                progress INTEGER NOT NULL DEFAULT 0,
+                progress_msg TEXT NOT NULL DEFAULT '等待启动全站扫描...',
+                error_msg TEXT DEFAULT '',
+                total_urls INTEGER NOT NULL DEFAULT 0,
+                scanned_pages INTEGER NOT NULL DEFAULT 0,
+                ok_pages INTEGER NOT NULL DEFAULT 0,
+                total_keywords INTEGER NOT NULL DEFAULT 0,
+                category_stats_json TEXT DEFAULT '[]',
+                summary_json TEXT DEFAULT '{}',
+                created_at TEXT NOT NULL,
+                completed_at TEXT DEFAULT ''
+            );
+
+            CREATE TABLE IF NOT EXISTS site_pages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                scan_id INTEGER NOT NULL,
+                url TEXT NOT NULL,
+                path TEXT NOT NULL,
+                http_status TEXT NOT NULL,
+                category TEXT NOT NULL,
+                sub_category TEXT NOT NULL DEFAULT '',
+                title TEXT DEFAULT '',
+                meta_keywords TEXT DEFAULT '',
+                meta_description TEXT DEFAULT '',
+                h1 TEXT DEFAULT '',
+                h2_list TEXT DEFAULT '',
+                canonical TEXT DEFAULT '',
+                schemas TEXT DEFAULT '',
+                keywords_count INTEGER NOT NULL DEFAULT 0,
+                issues_json TEXT DEFAULT '[]',
+                FOREIGN KEY (scan_id) REFERENCES site_scans(id) ON DELETE CASCADE
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_site_pages_scan ON site_pages(scan_id, category);
+
+            CREATE TABLE IF NOT EXISTS site_keywords (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                scan_id INTEGER NOT NULL,
+                keyword TEXT NOT NULL,
+                category TEXT NOT NULL,
+                sub_category TEXT NOT NULL DEFAULT '',
+                sources TEXT NOT NULL DEFAULT 'meta_kw',
+                page_count INTEGER NOT NULL DEFAULT 1,
+                sample_urls_json TEXT NOT NULL DEFAULT '[]',
+                priority TEXT NOT NULL DEFAULT '长尾词',
+                status TEXT NOT NULL DEFAULT '已布局',
+                notes TEXT NOT NULL DEFAULT '',
+                is_manual INTEGER NOT NULL DEFAULT 0,
+                updated_at TEXT NOT NULL DEFAULT '',
+                FOREIGN KEY (scan_id) REFERENCES site_scans(id) ON DELETE CASCADE
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_site_kw_scan_cat ON site_keywords(scan_id, category, priority);
+            CREATE INDEX IF NOT EXISTS idx_site_kw_scan_kw ON site_keywords(scan_id, keyword);
+
+            CREATE TABLE IF NOT EXISTS site_category_optimizations (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                scan_id INTEGER NOT NULL,
+                category TEXT NOT NULL,
+                mode TEXT NOT NULL DEFAULT 'llm',
+                model TEXT NOT NULL DEFAULT '',
+                health_score INTEGER NOT NULL DEFAULT 0,
+                report_json TEXT NOT NULL DEFAULT '{}',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                UNIQUE(scan_id, category),
+                FOREIGN KEY (scan_id) REFERENCES site_scans(id) ON DELETE CASCADE
+            );
             """
         )
         for k, v in DEFAULT_SETTINGS.items():
@@ -571,3 +645,536 @@ def compare_two_tasks(old_task_id: int, new_task_id: int) -> Dict[str, Any]:
         "regressed": sorted(regressed, key=lambda x: -x["heat_score"])[:50],
         "new_p0_gaps": sorted(new_p0_gaps, key=lambda x: -x["heat_score"])[:50],
     }
+
+
+# ---------------- Site-wide SEO Keyword Inventory ----------------
+def _row_to_site_scan(r: sqlite3.Row) -> Dict[str, Any]:
+    return {
+        "id": r["id"],
+        "site_url": r["site_url"],
+        "domain": r["domain"],
+        "status": r["status"],
+        "progress": r["progress"],
+        "progress_msg": r["progress_msg"],
+        "error_msg": r["error_msg"],
+        "total_urls": r["total_urls"],
+        "scanned_pages": r["scanned_pages"],
+        "ok_pages": r["ok_pages"],
+        "total_keywords": r["total_keywords"],
+        "category_stats": json.loads(r["category_stats_json"] or "[]"),
+        "summary": json.loads(r["summary_json"] or "{}"),
+        "created_at": r["created_at"],
+        "completed_at": r["completed_at"],
+    }
+
+
+def create_site_scan(site_url: str, domain: str) -> int:
+    with get_conn() as conn:
+        cur = conn.execute(
+            """
+            INSERT INTO site_scans (
+                site_url, domain, status, progress, progress_msg, created_at
+            ) VALUES (?, ?, 'queued', 0, '全站扫描任务已创建，准备解析站点地图...', ?)
+            """,
+            (site_url, domain, now_str()),
+        )
+        return int(cur.lastrowid)
+
+
+def update_site_scan_progress(
+    scan_id: int,
+    progress: int,
+    msg: str,
+    status: Optional[str] = None,
+) -> None:
+    with get_conn() as conn:
+        if status:
+            conn.execute(
+                "UPDATE site_scans SET progress=?, progress_msg=?, status=? WHERE id=?",
+                (progress, msg, status, scan_id),
+            )
+        else:
+            conn.execute(
+                "UPDATE site_scans SET progress=?, progress_msg=? WHERE id=?",
+                (progress, msg, scan_id),
+            )
+
+
+def fail_site_scan(scan_id: int, error_msg: str) -> None:
+    with get_conn() as conn:
+        conn.execute(
+            "UPDATE site_scans SET status='failed', error_msg=?, progress_msg=?, completed_at=? WHERE id=?",
+            (error_msg, f"扫描失败：{error_msg[:120]}", now_str(), scan_id),
+        )
+
+
+def complete_site_scan(
+    scan_id: int,
+    summary: Dict[str, Any],
+    category_stats: List[Dict[str, Any]],
+    pages: List[Dict[str, Any]],
+    keywords: List[Dict[str, Any]],
+) -> None:
+    ts = now_str()
+    with get_conn() as conn:
+        conn.execute("DELETE FROM site_pages WHERE scan_id=?", (scan_id,))
+        conn.execute("DELETE FROM site_keywords WHERE scan_id=?", (scan_id,))
+
+        conn.executemany(
+            """
+            INSERT INTO site_pages (
+                scan_id, url, path, http_status, category, sub_category,
+                title, meta_keywords, meta_description, h1, h2_list,
+                canonical, schemas, keywords_count, issues_json
+            ) VALUES (
+                :scan_id, :url, :path, :http_status, :category, :sub_category,
+                :title, :meta_keywords, :meta_description, :h1, :h2_list,
+                :canonical, :schemas, :keywords_count, :issues_json
+            )
+            """,
+            [{**p, "scan_id": scan_id} for p in pages],
+        )
+
+        conn.executemany(
+            """
+            INSERT INTO site_keywords (
+                scan_id, keyword, category, sub_category, sources, page_count,
+                sample_urls_json, priority, status, notes, is_manual, updated_at
+            ) VALUES (
+                :scan_id, :keyword, :category, :sub_category, :sources, :page_count,
+                :sample_urls_json, :priority, :status, :notes, :is_manual, :updated_at
+            )
+            """,
+            [{**k, "scan_id": scan_id, "updated_at": ts} for k in keywords],
+        )
+
+        conn.execute(
+            """
+            UPDATE site_scans
+            SET status='completed', progress=100, progress_msg='全站 SEO 关键词扫描与归类已完成',
+                total_urls=?, scanned_pages=?, ok_pages=?, total_keywords=?,
+                category_stats_json=?, summary_json=?, completed_at=?
+            WHERE id=?
+            """,
+            (
+                int(summary.get("total_urls", len(pages))),
+                int(summary.get("scanned_pages", len(pages))),
+                int(summary.get("ok_pages", 0)),
+                len(keywords),
+                json.dumps(category_stats, ensure_ascii=False),
+                json.dumps(summary, ensure_ascii=False),
+                ts,
+                scan_id,
+            ),
+        )
+
+
+def recompute_site_scan_stats(scan_id: int) -> Optional[Dict[str, Any]]:
+    with get_conn() as conn:
+        scan_row = conn.execute("SELECT * FROM site_scans WHERE id=?", (scan_id,)).fetchone()
+        if not scan_row:
+            return None
+        kw_rows = conn.execute(
+            "SELECT category, COUNT(*) AS c FROM site_keywords WHERE scan_id=? GROUP BY category",
+            (scan_id,),
+        ).fetchall()
+        pg_rows = conn.execute(
+            "SELECT category, COUNT(*) AS c FROM site_pages WHERE scan_id=? GROUP BY category",
+            (scan_id,),
+        ).fetchall()
+        prio_rows = conn.execute(
+            "SELECT priority, COUNT(*) AS c FROM site_keywords WHERE scan_id=? GROUP BY priority",
+            (scan_id,),
+        ).fetchall()
+        st_rows = conn.execute(
+            "SELECT status, COUNT(*) AS c FROM site_keywords WHERE scan_id=? GROUP BY status",
+            (scan_id,),
+        ).fetchall()
+
+        kw_map = {r["category"]: r["c"] for r in kw_rows}
+        pg_map = {r["category"]: r["c"] for r in pg_rows}
+        total_kw = sum(kw_map.values())
+        cats = sorted(
+            set(list(kw_map.keys()) + list(pg_map.keys())),
+            key=lambda c: (-kw_map.get(c, 0), -pg_map.get(c, 0)),
+        )
+        cat_stats = [
+            {
+                "category": c,
+                "keyword_count": kw_map.get(c, 0),
+                "page_count": pg_map.get(c, 0),
+                "pct": round(kw_map.get(c, 0) / max(1, total_kw) * 100, 1),
+            }
+            for c in cats
+        ]
+        summary = json.loads(scan_row["summary_json"] or "{}")
+        summary["total_keywords"] = total_kw
+        summary["category_count"] = len(cats)
+        summary["priority_counts"] = {r["priority"]: r["c"] for r in prio_rows}
+        summary["status_counts"] = {r["status"]: r["c"] for r in st_rows}
+
+        conn.execute(
+            "UPDATE site_scans SET total_keywords=?, category_stats_json=?, summary_json=? WHERE id=?",
+            (total_kw, json.dumps(cat_stats, ensure_ascii=False), json.dumps(summary, ensure_ascii=False), scan_id),
+        )
+    return get_site_scan(scan_id)
+
+
+def list_site_scans(limit: int = 20) -> List[Dict[str, Any]]:
+    with get_conn() as conn:
+        rows = conn.execute(
+            "SELECT * FROM site_scans ORDER BY id DESC LIMIT ?", (limit,)
+        ).fetchall()
+        return [_row_to_site_scan(r) for r in rows]
+
+
+def get_site_scan(scan_id: int) -> Optional[Dict[str, Any]]:
+    with get_conn() as conn:
+        r = conn.execute("SELECT * FROM site_scans WHERE id=?", (scan_id,)).fetchone()
+        return _row_to_site_scan(r) if r else None
+
+
+def delete_site_scan(scan_id: int) -> bool:
+    with get_conn() as conn:
+        cur = conn.execute("DELETE FROM site_scans WHERE id=?", (scan_id,))
+        return cur.rowcount > 0
+
+
+def get_site_keywords(
+    scan_id: int,
+    category: Optional[str] = None,
+    source: Optional[str] = None,
+    priority: Optional[str] = None,
+    status: Optional[str] = None,
+    search: Optional[str] = None,
+    sort_by: str = "default",
+    limit: int = 300,
+    offset: int = 0,
+) -> Dict[str, Any]:
+    clauses = ["scan_id=?"]
+    params: List[Any] = [scan_id]
+    if category and category != "all":
+        clauses.append("category=?")
+        params.append(category)
+    if source and source != "all":
+        clauses.append("sources LIKE ?")
+        params.append(f"%{source}%")
+    if priority and priority != "all":
+        clauses.append("priority=?")
+        params.append(priority)
+    if status and status != "all":
+        clauses.append("status=?")
+        params.append(status)
+    if search:
+        s = f"%{search.strip().lower()}%"
+        clauses.append("(LOWER(keyword) LIKE ? OR LOWER(sub_category) LIKE ? OR LOWER(notes) LIKE ? OR LOWER(sample_urls_json) LIKE ?)")
+        params.extend([s, s, s, s])
+
+    where = " AND ".join(clauses)
+    cat_clauses = ["scan_id=?"]
+    cat_params: List[Any] = [scan_id]
+    if category and category != "all":
+        cat_clauses.append("category=?")
+        cat_params.append(category)
+    cat_where = " AND ".join(cat_clauses)
+
+    order_map = {
+        "default": "CASE priority WHEN '核心大词' THEN 0 WHEN '业务功能词' THEN 1 WHEN '场景/行业词' THEN 2 WHEN '品牌词' THEN 3 WHEN '语种长尾词' THEN 4 WHEN '问答/教程词' THEN 5 WHEN '泛用/待清理词' THEN 6 ELSE 7 END, page_count DESC, LENGTH(keyword) ASC",
+        "pages_desc": "page_count DESC, LENGTH(keyword) ASC",
+        "keyword_asc": "keyword ASC",
+        "updated_desc": "is_manual DESC, updated_at DESC, id DESC",
+    }
+    order_sql = order_map.get(sort_by, order_map["default"])
+
+    with get_conn() as conn:
+        total = conn.execute(
+            f"SELECT COUNT(*) AS c FROM site_keywords WHERE {where}", params
+        ).fetchone()["c"]
+        type_rows = conn.execute(
+            f"SELECT priority, COUNT(*) AS c FROM site_keywords WHERE {cat_where} GROUP BY priority",
+            cat_params,
+        ).fetchall()
+        cat_total = sum(r["c"] for r in type_rows)
+        type_counts = {r["priority"]: r["c"] for r in type_rows}
+        rows = conn.execute(
+            f"SELECT * FROM site_keywords WHERE {where} ORDER BY {order_sql} LIMIT ? OFFSET ?",
+            params + [limit, offset],
+        ).fetchall()
+        items = []
+        for r in rows:
+            d = dict(r)
+            d["sample_urls"] = json.loads(d.pop("sample_urls_json", "[]") or "[]")
+            items.append(d)
+        return {"total": total, "cat_total": cat_total, "type_counts": type_counts, "items": items}
+
+
+def get_all_site_keywords(scan_id: int) -> List[Dict[str, Any]]:
+    res = get_site_keywords(scan_id=scan_id, limit=100000, offset=0)
+    return res["items"]
+
+
+def add_manual_site_keyword(
+    scan_id: int,
+    keyword: str,
+    category: str,
+    sub_category: str = "手动归类",
+    priority: str = "核心大词",
+    status: str = "规划待上线",
+    notes: str = "",
+    target_url: str = "",
+) -> Dict[str, Any]:
+    sample_urls = []
+    if target_url.strip():
+        sample_urls.append({"url": target_url.strip(), "path": target_url.strip(), "title": "手动指定目标页", "category": category, "sources": ["manual"]})
+    ts = now_str()
+    with get_conn() as conn:
+        cur = conn.execute(
+            """
+            INSERT INTO site_keywords (
+                scan_id, keyword, category, sub_category, sources, page_count,
+                sample_urls_json, priority, status, notes, is_manual, updated_at
+            ) VALUES (?, ?, ?, ?, 'manual', ?, ?, ?, ?, ?, 1, ?)
+            """,
+            (
+                scan_id,
+                keyword.strip(),
+                category.strip() or "未分类",
+                sub_category.strip() or "手动归类",
+                len(sample_urls),
+                json.dumps(sample_urls, ensure_ascii=False),
+                priority.strip() or "核心大词",
+                status.strip() or "规划待上线",
+                notes.strip(),
+                ts,
+            ),
+        )
+        kw_id = int(cur.lastrowid)
+        row = conn.execute("SELECT * FROM site_keywords WHERE id=?", (kw_id,)).fetchone()
+    recompute_site_scan_stats(scan_id)
+    d = dict(row)
+    d["sample_urls"] = json.loads(d.pop("sample_urls_json", "[]") or "[]")
+    return d
+
+
+def update_site_keyword(kw_id: int, fields: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    allowed = {"keyword", "category", "sub_category", "priority", "status", "notes"}
+    sets = []
+    params: List[Any] = []
+    for k, v in fields.items():
+        if k in allowed and v is not None:
+            sets.append(f"{k}=?")
+            params.append(str(v).strip())
+    if not sets:
+        return None
+    sets.append("updated_at=?")
+    params.append(now_str())
+    params.append(kw_id)
+
+    with get_conn() as conn:
+        row = conn.execute("SELECT scan_id FROM site_keywords WHERE id=?", (kw_id,)).fetchone()
+        if not row:
+            return None
+        scan_id = row["scan_id"]
+        conn.execute(f"UPDATE site_keywords SET {', '.join(sets)} WHERE id=?", params)
+        updated = conn.execute("SELECT * FROM site_keywords WHERE id=?", (kw_id,)).fetchone()
+    recompute_site_scan_stats(scan_id)
+    d = dict(updated)
+    d["sample_urls"] = json.loads(d.pop("sample_urls_json", "[]") or "[]")
+    return d
+
+
+def batch_update_site_keywords(
+    ids: List[int],
+    action: str,
+    category: Optional[str] = None,
+    sub_category: Optional[str] = None,
+    priority: Optional[str] = None,
+    status: Optional[str] = None,
+) -> Dict[str, Any]:
+    clean_ids = [int(i) for i in ids if str(i).isdigit()]
+    if not clean_ids:
+        return {"ok": False, "affected": 0}
+    placeholders = ",".join("?" for _ in clean_ids)
+    with get_conn() as conn:
+        scan_rows = conn.execute(
+            f"SELECT DISTINCT scan_id FROM site_keywords WHERE id IN ({placeholders})",
+            clean_ids,
+        ).fetchall()
+        scan_ids = [r["scan_id"] for r in scan_rows]
+        if not scan_ids:
+            return {"ok": False, "affected": 0}
+
+        if action == "delete":
+            cur = conn.execute(
+                f"DELETE FROM site_keywords WHERE id IN ({placeholders})", clean_ids
+            )
+            affected = cur.rowcount
+        else:
+            sets = ["updated_at=?"]
+            params: List[Any] = [now_str()]
+            if category is not None and category.strip():
+                sets.append("category=?")
+                params.append(category.strip())
+            if sub_category is not None and sub_category.strip():
+                sets.append("sub_category=?")
+                params.append(sub_category.strip())
+            if priority is not None and priority.strip():
+                sets.append("priority=?")
+                params.append(priority.strip())
+            if status is not None and status.strip():
+                sets.append("status=?")
+                params.append(status.strip())
+            if len(sets) == 1:
+                return {"ok": False, "affected": 0}
+            cur = conn.execute(
+                f"UPDATE site_keywords SET {', '.join(sets)} WHERE id IN ({placeholders})",
+                params + clean_ids,
+            )
+            affected = cur.rowcount
+
+    for sid in scan_ids:
+        recompute_site_scan_stats(sid)
+    return {"ok": True, "affected": affected, "scan_ids": scan_ids}
+
+
+def get_site_pages(
+    scan_id: int,
+    category: Optional[str] = None,
+    issue: Optional[str] = None,
+    search: Optional[str] = None,
+    limit: int = 200,
+    offset: int = 0,
+) -> Dict[str, Any]:
+    clauses = ["scan_id=?"]
+    params: List[Any] = [scan_id]
+    if category and category != "all":
+        clauses.append("category=?")
+        params.append(category)
+    if issue and issue != "all":
+        if issue == "any_issue":
+            clauses.append("issues_json != '[]'")
+        elif issue == "healthy":
+            clauses.append("issues_json = '[]'")
+        elif issue == "非200死链":
+            clauses.append("http_status != '200'")
+        elif issue == "Title重复":
+            clauses.append("issues_json LIKE '%Title与%'")
+        else:
+            clauses.append("issues_json LIKE ?")
+            params.append(f"%{issue}%")
+    if search:
+        s = f"%{search.strip().lower()}%"
+        clauses.append("(LOWER(url) LIKE ? OR LOWER(title) LIKE ? OR LOWER(meta_keywords) LIKE ? OR LOWER(h1) LIKE ?)")
+        params.extend([s, s, s, s])
+
+    where = " AND ".join(clauses)
+    with get_conn() as conn:
+        total = conn.execute(
+            f"SELECT COUNT(*) AS c FROM site_pages WHERE {where}", params
+        ).fetchone()["c"]
+        rows = conn.execute(
+            f"""
+            SELECT * FROM site_pages WHERE {where}
+            ORDER BY CASE WHEN http_status != '200' THEN 0 ELSE 1 END, id ASC
+            LIMIT ? OFFSET ?
+            """,
+            params + [limit, offset],
+        ).fetchall()
+        items = []
+        for r in rows:
+            d = dict(r)
+            d["issues"] = json.loads(d.pop("issues_json", "[]") or "[]")
+            items.append(d)
+        return {"total": total, "items": items}
+
+
+def get_all_site_pages(scan_id: int) -> List[Dict[str, Any]]:
+    res = get_site_pages(scan_id=scan_id, limit=100000, offset=0)
+    return res["items"]
+
+
+# ---------------- Site Category Optimization Reports ----------------
+def save_site_category_optimization(
+    scan_id: int,
+    category: str,
+    report: Dict[str, Any],
+) -> Dict[str, Any]:
+    ts = now_str()
+    with get_conn() as conn:
+        conn.execute(
+            """
+            INSERT INTO site_category_optimizations (
+                scan_id, category, mode, model, health_score, report_json, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(scan_id, category) DO UPDATE SET
+                mode=excluded.mode,
+                model=excluded.model,
+                health_score=excluded.health_score,
+                report_json=excluded.report_json,
+                updated_at=excluded.updated_at
+            """,
+            (
+                scan_id,
+                category,
+                str(report.get("mode", "rule")),
+                str(report.get("model", "")),
+                int(report.get("health_score", 0)),
+                json.dumps(report, ensure_ascii=False),
+                ts,
+                ts,
+            ),
+        )
+    return get_site_category_optimization(scan_id, category) or {}
+
+
+def get_site_category_optimization(scan_id: int, category: str) -> Optional[Dict[str, Any]]:
+    with get_conn() as conn:
+        r = conn.execute(
+            "SELECT * FROM site_category_optimizations WHERE scan_id=? AND category=?",
+            (scan_id, category),
+        ).fetchone()
+        if not r:
+            return None
+        return {
+            "id": r["id"],
+            "scan_id": r["scan_id"],
+            "category": r["category"],
+            "mode": r["mode"],
+            "model": r["model"],
+            "health_score": r["health_score"],
+            "report": json.loads(r["report_json"] or "{}"),
+            "created_at": r["created_at"],
+            "updated_at": r["updated_at"],
+        }
+
+
+def list_site_category_optimizations(scan_id: int) -> List[Dict[str, Any]]:
+    with get_conn() as conn:
+        rows = conn.execute(
+            """
+            SELECT id, scan_id, category, mode, model, health_score, created_at, updated_at
+            FROM site_category_optimizations WHERE scan_id=?
+            ORDER BY updated_at DESC
+            """,
+            (scan_id,),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
+def reclassify_site_scan_keyword_types(scan_id: int, classifier_fn) -> Optional[Dict[str, Any]]:
+    """
+    Re-evaluate SEO keyword types (6+1 taxonomy) for non-manual keywords of an existing scan.
+    """
+    with get_conn() as conn:
+        rows = conn.execute(
+            "SELECT id, keyword, category, sources, sample_urls_json FROM site_keywords WHERE scan_id=? AND is_manual=0",
+            (scan_id,),
+        ).fetchall()
+        updates = []
+        for r in rows:
+            sources_set = {s.strip() for s in str(r["sources"] or "").split(",") if s.strip()}
+            pages = json.loads(r["sample_urls_json"] or "[]")
+            new_type = classifier_fn(r["keyword"], r["category"], sources_set, pages)
+            updates.append((new_type, r["id"]))
+        conn.executemany("UPDATE site_keywords SET priority=? WHERE id=?", updates)
+    return recompute_site_scan_stats(scan_id)

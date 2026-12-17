@@ -9,6 +9,27 @@ const state = {
   kwDebounce: null,
   modelFetchDebounce: null,
   returnContext: null, // { view: 'dashboard'|'new-task', taskId?: number, regenAdvice?: boolean }
+  // Site-wide SEO keyword inventory state
+  siteScans: [],
+  currentSiteScanId: null,
+  currentSiteScan: null,
+  siteEventSource: null,
+  siteCategory: "all",
+  siteSeoType: "all",
+  siteTypeCounts: {},
+  siteCatTotalKws: 0,
+  siteKwOffset: 0,
+  siteKwTotal: 0,
+  siteKwPageSize: 100,
+  siteKwCache: [],
+  siteSelectedIds: new Set(),
+  sitePageOffset: 0,
+  sitePageTotal: 0,
+  sitePageSize: 80,
+  siteKwDebounce: null,
+  sitePageDebounce: null,
+  siteOptIndex: {},       // { [category]: { health_score, updated_at, mode } }
+  currentOptRecord: null, // full saved optimization record for selected category
 };
 
 const SERP_LABELS = {
@@ -72,6 +93,7 @@ function switchView(viewId) {
   if (viewId === "dashboard" && !state.currentTaskId && state.tasksCache.length > 0) {
     openTask(state.tasksCache[0].id);
   }
+  if (viewId === "site-audit") loadSiteScans();
   if (viewId === "monitors") loadMonitors();
   if (viewId === "settings") loadSettings();
 }
@@ -122,13 +144,21 @@ async function handleReturnAfterSettings() {
   state.returnContext = null;
 }
 
-// Tabs inside dashboard
+// Tabs scoped to nearest .card so dashboard & site-audit tabs stay independent
 document.querySelectorAll(".tab-btn").forEach((btn) => {
   btn.addEventListener("click", () => {
-    document.querySelectorAll(".tab-btn").forEach((b) => b.classList.remove("active"));
-    document.querySelectorAll(".tab-panel").forEach((p) => p.classList.remove("active"));
+    const scope = btn.closest(".card") || document;
+    scope.querySelectorAll(".tab-btn").forEach((b) => b.classList.remove("active"));
+    scope.querySelectorAll(".tab-panel").forEach((p) => p.classList.remove("active"));
     btn.classList.add("active");
-    document.getElementById(btn.dataset.tab).classList.add("active");
+    const panel = document.getElementById(btn.dataset.tab);
+    if (panel) panel.classList.add("active");
+    if (btn.dataset.tab === "tab-site-pages" && state.currentSiteScanId) {
+      loadSitePages(0);
+    }
+    if (btn.dataset.tab === "tab-site-optimize" && state.currentSiteScanId) {
+      loadCategoryOptimizationView();
+    }
   });
 });
 
@@ -1139,8 +1169,1142 @@ async function testLlm() {
   }
 }
 
+// ---------------- Site-wide SEO Keyword Inventory & Category Manager ----------------
+const SITE_PRIORITIES = [
+  "核心大词",
+  "业务功能词",
+  "场景/行业词",
+  "品牌词",
+  "语种长尾词",
+  "问答/教程词",
+  "泛用/待清理词",
+];
+const SEO_TYPE_META = {
+  "核心大词": { short: "行业流量大词", tip: "搜索量最大，放首页/一级频道主入口" },
+  "业务功能词": { short: "高转化工具词", tip: "用户马上要用工具，转化最值钱，必进 Title/H1" },
+  "场景/行业词": { short: "B端方案词", tip: "客单高竞争小，放解决方案页" },
+  "品牌词": { short: "品牌自带词", tip: "冲着品牌来的词，首页守住即可" },
+  "语种长尾词": { short: "批量长尾词", tip: "多语种专页批量吃掉全站长尾流量" },
+  "问答/教程词": { short: "拉新截流词", tip: "文章/FAQ拦截找方法的新用户" },
+  "泛用/待清理词": { short: "建议删换", tip: "过泛或跨页堆砌的词，建议替换为精准功能词" },
+};
+const SITE_STATUSES = ["已布局", "需重点优化", "仅标题/H1未填Meta", "疑似重复/泛用", "规划待上线", "已忽略"];
+
+function closeModal(id) {
+  const el = document.getElementById(id);
+  if (el) el.classList.remove("show");
+}
+
+function getSiteCategoryList() {
+  const cats = (state.currentSiteScan?.category_stats || []).map((c) => c.category);
+  const defaults = [
+    "首页与品牌总览",
+    "视频翻译与AI视频",
+    "文档与PDF翻译",
+    "多语种/小语种互译",
+    "图片与图文翻译",
+    "文本与音频语音翻译",
+    "格式转换工具",
+    "行业解决方案",
+    "SEO评测与教程文章",
+    "其他页面",
+  ];
+  return Array.from(new Set([...cats, ...defaults]));
+}
+
+function statusSelectClass(st) {
+  if (st === "已布局") return "st-ok";
+  if (st === "需重点优化" || st === "疑似重复/泛用") return "st-danger";
+  if (st === "仅标题/H1未填Meta") return "st-warn";
+  if (st === "规划待上线") return "st-info";
+  return "";
+}
+
+async function loadSiteScans(autoOpenId = null) {
+  try {
+    const res = await api("/api/site-scans");
+    state.siteScans = res.items || [];
+    const latestCompleted = state.siteScans.find((s) => s.status === "completed") || state.siteScans[0];
+    document.getElementById("nav-site-kw-count").textContent = latestCompleted
+      ? String(latestCompleted.total_keywords || 0)
+      : "0";
+
+    const sel = document.getElementById("site-scan-select");
+    if (sel) {
+      sel.innerHTML = state.siteScans
+        .map(
+          (s) =>
+            `<option value="${s.id}">#${s.id} ${esc(s.domain)} (${s.total_keywords || 0}词 · ${esc((s.completed_at || s.created_at || "").slice(5, 16))})</option>`
+        )
+        .join("");
+    }
+
+    if (state.siteScans.length === 0) {
+      document.getElementById("site-actions").style.display = "none";
+      document.getElementById("site-body").style.display = "none";
+      document.getElementById("site-empty").style.display = "block";
+      return;
+    }
+
+    const targetId = autoOpenId || state.currentSiteScanId || state.siteScans[0].id;
+    const exists = state.siteScans.some((s) => s.id === targetId);
+    await openSiteScan(exists ? targetId : state.siteScans[0].id);
+  } catch (err) {
+    toast("加载全站词库失败：" + err.message);
+  }
+}
+
+async function openSiteScan(scanId) {
+  if (state.siteEventSource) {
+    state.siteEventSource.close();
+    state.siteEventSource = null;
+  }
+  state.currentSiteScanId = scanId;
+  const sel = document.getElementById("site-scan-select");
+  if (sel) sel.value = String(scanId);
+
+  const scan = await api(`/api/site-scans/${scanId}`);
+  state.currentSiteScan = scan;
+  document.getElementById("site-actions").style.display = "flex";
+  document.getElementById("site-empty").style.display = "none";
+
+  const progBox = document.getElementById("site-scan-progress");
+  const bodyEl = document.getElementById("site-body");
+
+  if (scan.status === "queued" || scan.status === "running") {
+    progBox.style.display = "block";
+    bodyEl.style.display = "none";
+    updateSiteProgressUI(scan.progress, scan.progress_msg);
+    listenSiteScanProgress(scanId);
+  } else if (scan.status === "failed") {
+    progBox.style.display = "block";
+    bodyEl.style.display = "none";
+    updateSiteProgressUI(100, `扫描失败：${scan.error_msg || scan.progress_msg}`);
+  } else {
+    progBox.style.display = "none";
+    bodyEl.style.display = "block";
+    await loadSiteOptIndex(scanId);
+    renderSiteScanSummary(scan);
+    await loadSiteKeywords(0);
+    if (document.getElementById("tab-site-pages")?.classList.contains("active")) {
+      await loadSitePages(0);
+    }
+    if (document.getElementById("tab-site-optimize")?.classList.contains("active")) {
+      await loadCategoryOptimizationView();
+    }
+  }
+}
+
+function onSelectSiteScan() {
+  const val = parseInt(document.getElementById("site-scan-select").value, 10);
+  if (val) {
+    state.siteCategory = "all";
+    openSiteScan(val);
+  }
+}
+
+function updateSiteProgressUI(pct, msg) {
+  document.getElementById("site-prog-pct").textContent = `${pct || 0}%`;
+  document.getElementById("site-prog-fill").style.width = `${pct || 0}%`;
+  document.getElementById("site-prog-msg").textContent = msg || "";
+}
+
+function listenSiteScanProgress(scanId) {
+  const es = new EventSource(`/api/site-scans/${scanId}/stream`);
+  state.siteEventSource = es;
+  es.onmessage = async (ev) => {
+    try {
+      const data = JSON.parse(ev.data);
+      updateSiteProgressUI(data.progress, data.message);
+      if (data.status === "completed") {
+        es.close();
+        state.siteEventSource = null;
+        toast("全站 SEO 关键词扫描与归类已完成！");
+        await loadSiteScans(scanId);
+      } else if (data.status === "failed") {
+        es.close();
+        state.siteEventSource = null;
+        toast("全站扫描失败：" + data.message);
+      }
+    } catch {}
+  };
+  es.onerror = () => {
+    setTimeout(async () => {
+      if (state.currentSiteScanId === scanId) {
+        try {
+          const cur = await api(`/api/site-scans/${scanId}`);
+          if (cur.status === "completed") {
+            es.close();
+            state.siteEventSource = null;
+            await loadSiteScans(scanId);
+          }
+        } catch {}
+      }
+    }, 2000);
+  };
+}
+
+document.getElementById("site-scan-form")?.addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const btn = document.getElementById("btn-start-site-scan");
+  const siteUrl = document.getElementById("site-scan-url").value.trim();
+  const maxPages = parseInt(document.getElementById("site-scan-max").value, 10) || 1200;
+  btn.disabled = true;
+  btn.textContent = "正在启动扫描...";
+  try {
+    const scan = await api("/api/site-scans", {
+      method: "POST",
+      body: JSON.stringify({ site_url: siteUrl, max_pages: maxPages }),
+    });
+    state.siteCategory = "all";
+    toast(`已启动全站扫描 #${scan.id}，正在高速解析页面...`);
+    await loadSiteScans(scan.id);
+  } catch (err) {
+    toast("启动失败：" + err.message);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "🔍 扫描全站 SEO 关键词";
+  }
+});
+
+function renderSiteScanSummary(scan) {
+  const s = scan.summary || {};
+  const prio = s.priority_counts || {};
+  const iss = s.issue_counts || {};
+
+  document.getElementById("nav-site-kw-count").textContent = String(scan.total_keywords || 0);
+  document.getElementById("site-kpi-pages").textContent = `${scan.ok_pages || 0} / ${scan.scanned_pages || 0}`;
+  document.getElementById("site-kpi-pages-sub").textContent =
+    `Sitemap 原始 ${s.sitemap_raw_count || 0} · 去重 ${s.sitemap_dup_count || 0} · 跳过分页 ${s.skipped_pagination || 0}`;
+
+  document.getElementById("site-kpi-kws").textContent = (scan.total_keywords || 0).toLocaleString();
+  document.getElementById("site-kpi-kws-sub").textContent =
+    `核心大词 ${prio["核心大词"] || 0} · 业务功能词 ${prio["业务功能词"] || 0} · 语种长尾 ${prio["语种长尾词"] || 0}`;
+
+  const cats = scan.category_stats || [];
+  document.getElementById("site-kpi-cats").textContent = String(cats.length);
+  document.getElementById("site-kpi-cats-sub").textContent =
+    `场景词 ${prio["场景/行业词"] || 0} · 教程词 ${prio["问答/教程词"] || 0} · 待清理 ${prio["泛用/待清理词"] || 0}`;
+
+  document.getElementById("site-kpi-issues").textContent = String(s.pages_with_issues || 0);
+  const issueBits = Object.entries(iss)
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 3)
+    .map(([k, v]) => `${k} ${v}`)
+    .join(" · ");
+  document.getElementById("site-kpi-issues-sub").textContent = issueBits || "全站 TDK 结构良好";
+
+  document.getElementById("site-scan-meta").textContent =
+    `${scan.site_url} · 更新于 ${scan.completed_at || scan.created_at}`;
+
+  // Category Cards (with saved optimization score badges)
+  const grid = document.getElementById("site-cat-grid");
+  const allCard = `
+    <button type="button" class="cat-card ${state.siteCategory === "all" ? "active" : ""}" onclick="selectSiteCategory('all')">
+      <div class="cat-card-name">全部业务分类</div>
+      <div class="cat-card-nums">
+        <span><strong>${scan.total_keywords || 0}</strong> 词</span>
+        <span>${scan.scanned_pages || 0} 页</span>
+      </div>
+      <div class="cat-card-bar"><div class="cat-card-bar-fill" style="width:100%"></div></div>
+    </button>
+  `;
+  const catCards = cats
+    .map((c) => {
+      const optMeta = state.siteOptIndex[c.category];
+      const badgeHtml = optMeta
+        ? `<span class="cat-opt-badge" title="已生成优化方案">已出方案 ${optMeta.health_score}分</span>`
+        : "";
+      return `
+      <button type="button" class="cat-card ${state.siteCategory === c.category ? "active" : ""}" onclick="selectSiteCategory('${esc(c.category).replace(/'/g, "\\'")}')">
+        ${badgeHtml}
+        <div class="cat-card-name" title="${esc(c.category)}" style="padding-right:${optMeta ? "76px" : "0"};">${esc(c.category)}</div>
+        <div class="cat-card-nums">
+          <span><strong>${c.keyword_count}</strong> 词</span>
+          <span>${c.page_count} 页 (${c.pct}%)</span>
+        </div>
+        <div class="cat-card-bar"><div class="cat-card-bar-fill" style="width:${Math.max(4, Math.min(100, c.pct))}%"></div></div>
+      </button>
+    `;
+    })
+    .join("");
+  grid.innerHTML = allCard + catCards;
+
+  // Render 6+1 SEO Type chips (synced to current category counts if loaded, else scan totals)
+  renderSeoTypeStrip(
+    state.siteCategory === "all" ? prio : state.siteTypeCounts,
+    state.siteCategory === "all" ? (scan.total_keywords || 0) : state.siteCatTotalKws
+  );
+  updateOptCtaBar();
+
+  // Sync batch category dropdown & add-keyword datalist
+  const catList = getSiteCategoryList();
+  const batchCatSel = document.getElementById("sk-batch-cat");
+  if (batchCatSel) {
+    batchCatSel.innerHTML =
+      `<option value="">移至分类...</option>` +
+      catList.map((c) => `<option value="${esc(c)}">${esc(c)}</option>`).join("");
+  }
+  const dl = document.getElementById("site-cat-datalist");
+  if (dl) {
+    dl.innerHTML = catList.map((c) => `<option value="${esc(c)}"></option>`).join("");
+  }
+}
+
+function renderSeoTypeStrip(typeCountsMap, totalCount) {
+  const typeStrip = document.getElementById("site-type-strip");
+  if (!typeStrip) return;
+  const curType = state.siteSeoType || "all";
+  const counts = typeCountsMap || {};
+  const allChip = `<button type="button" class="type-chip ${curType === "all" ? "active" : ""}" onclick="quickFilterSeoType('all')">
+    <span>全部词型</span> <strong>${totalCount || 0}</strong>
+  </button>`;
+  const typeChips = SITE_PRIORITIES.map((t) => {
+    const meta = SEO_TYPE_META[t] || {};
+    const cnt = counts[t] || 0;
+    const isNoise = t === "泛用/待清理词";
+    return `<button type="button" class="type-chip ${isNoise ? "noise" : ""} ${curType === t ? "active" : ""}" title="${esc(meta.tip || "")}" onclick="quickFilterSeoType('${esc(t)}')">
+      <span>${esc(t)}</span>
+      <span class="type-chip-sub">${esc(meta.short || "")}</span>
+      <strong>${cnt}</strong>
+    </button>`;
+  }).join("");
+  typeStrip.innerHTML = allChip + typeChips;
+}
+
+function selectSiteCategory(cat) {
+  state.siteCategory = cat;
+  renderSiteScanSummary(state.currentSiteScan);
+  loadSiteKeywords(0);
+  if (document.getElementById("tab-site-pages")?.classList.contains("active")) {
+    loadSitePages(0);
+  }
+  if (document.getElementById("tab-site-optimize")?.classList.contains("active")) {
+    loadCategoryOptimizationView();
+  }
+}
+
+function quickFilterSeoType(seoType) {
+  state.siteSeoType = seoType || "all";
+  loadSiteKeywords(0);
+}
+
+function debouncedLoadSiteKeywords() {
+  clearTimeout(state.siteKwDebounce);
+  state.siteKwDebounce = setTimeout(() => loadSiteKeywords(0), 220);
+}
+
+function debouncedLoadSitePages() {
+  clearTimeout(state.sitePageDebounce);
+  state.sitePageDebounce = setTimeout(() => loadSitePages(0), 220);
+}
+
+function updateSiteBatchBar() {
+  const n = state.siteSelectedIds.size;
+  const bar = document.getElementById("site-kw-batch-bar");
+  const label = document.getElementById("sk-selected-count");
+  if (n > 0) {
+    bar.classList.add("show");
+    label.textContent = `已选 ${n} 个词`;
+  } else {
+    bar.classList.remove("show");
+  }
+}
+
+function toggleSiteKwCheck(id, checked) {
+  if (checked) state.siteSelectedIds.add(id);
+  else state.siteSelectedIds.delete(id);
+  updateSiteBatchBar();
+}
+
+function toggleAllSiteKwChecks(checked) {
+  state.siteSelectedIds.clear();
+  document.querySelectorAll(".sk-row-chk").forEach((el) => {
+    el.checked = checked;
+    if (checked) state.siteSelectedIds.add(parseInt(el.dataset.id, 10));
+  });
+  updateSiteBatchBar();
+}
+
+function renderSourcePills(sourcesStr) {
+  const map = {
+    meta_kw: ["Meta", "src-meta"],
+    title: ["Title", "src-title"],
+    h1: ["H1", "src-h1"],
+    manual: ["手动", "src-manual"],
+  };
+  return String(sourcesStr || "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean)
+    .map((s) => {
+      const [lbl, cls] = map[s] || [s, "src-meta"];
+      return `<span class="src-pill ${cls}">${lbl}</span>`;
+    })
+    .join("");
+}
+
+async function loadSiteKeywords(offset = 0) {
+  if (!state.currentSiteScanId) return;
+  state.siteKwOffset = Math.max(0, offset);
+  state.siteSelectedIds.clear();
+  const checkAll = document.getElementById("sk-check-all");
+  if (checkAll) checkAll.checked = false;
+  updateSiteBatchBar();
+
+  const params = new URLSearchParams({
+    category: state.siteCategory || "all",
+    source: document.getElementById("sk-source").value,
+    priority: state.siteSeoType || "all",
+    status: document.getElementById("sk-status").value,
+    search: document.getElementById("sk-search").value.trim(),
+    sort_by: document.getElementById("sk-sort").value,
+    limit: String(state.siteKwPageSize),
+    offset: String(state.siteKwOffset),
+  });
+
+  const res = await api(`/api/site-scans/${state.currentSiteScanId}/keywords?${params}`);
+  state.siteKwTotal = res.total || 0;
+  state.siteTypeCounts = res.type_counts || {};
+  state.siteCatTotalKws = res.cat_total ?? state.siteKwTotal;
+  state.siteKwCache = res.items || [];
+  renderSeoTypeStrip(state.siteTypeCounts, state.siteCatTotalKws);
+  document.getElementById("sk-total-label").textContent =
+    `共 ${state.siteKwTotal} 条（分类：${state.siteCategory === "all" ? "全部" : state.siteCategory}${state.siteSeoType !== "all" ? " · " + state.siteSeoType : ""}）`;
+
+  const catList = getSiteCategoryList();
+  const tbody = document.getElementById("sk-tbody");
+  if (state.siteKwCache.length === 0) {
+    tbody.innerHTML = `<tr><td colspan="10" style="text-align:center;color:var(--text-muted);padding:26px;">当前筛选条件下暂无关键词</td></tr>`;
+  } else {
+    tbody.innerHTML = state.siteKwCache
+      .map((k, idx) => {
+        const catOpts = Array.from(new Set([...catList, k.category]))
+          .map((c) => `<option value="${esc(c)}" ${c === k.category ? "selected" : ""}>${esc(c)}</option>`)
+          .join("");
+        const prioOpts = SITE_PRIORITIES.map(
+          (p) => `<option value="${p}" ${p === k.priority ? "selected" : ""}>${p}</option>`
+        ).join("");
+        const stOpts = SITE_STATUSES.map(
+          (st) => `<option value="${st}" ${st === k.status ? "selected" : ""}>${st}</option>`
+        ).join("");
+        const firstUrl = (k.sample_urls && k.sample_urls[0] && k.sample_urls[0].url) || "";
+        return `
+          <tr>
+            <td><input type="checkbox" class="sk-row-chk" data-id="${k.id}" onchange="toggleSiteKwCheck(${k.id}, this.checked)" /></td>
+            <td>
+              <strong>${esc(k.keyword)}</strong>
+              ${k.is_manual ? '<span class="src-pill src-manual" style="margin-left:4px;">手动</span>' : ""}
+            </td>
+            <td>
+              <select class="inline-select" onchange="updateSiteKwInline(${k.id}, {category: this.value})">
+                ${catOpts}
+              </select>
+            </td>
+            <td style="font-size:12px;color:var(--text-muted);">${esc(k.sub_category || "-")}</td>
+            <td>
+              <select class="inline-select" onchange="updateSiteKwInline(${k.id}, {priority: this.value})">
+                ${prioOpts}
+              </select>
+            </td>
+            <td>
+              <select class="inline-select ${statusSelectClass(k.status)}" onchange="this.className='inline-select '+statusSelectClass(this.value);updateSiteKwInline(${k.id}, {status: this.value})">
+                ${stOpts}
+              </select>
+            </td>
+            <td>${renderSourcePills(k.sources)}</td>
+            <td>
+              <button type="button" class="btn btn-secondary btn-sm" style="padding:3px 8px;font-size:12px;" onclick="showSiteKwUrls(${idx})">
+                ${k.page_count} 页 ↗
+              </button>
+            </td>
+            <td>
+              <input type="text" class="inline-note" value="${esc(k.notes || "")}" placeholder="点击加备注"
+                onblur="if(this.value !== this.defaultValue){this.defaultValue=this.value;updateSiteKwInline(${k.id}, {notes: this.value});}" />
+            </td>
+            <td>
+              <button type="button" class="btn btn-secondary btn-sm" style="padding:3px 8px;font-size:12px;"
+                onclick="sendSingleToNewTask('${esc(k.keyword).replace(/'/g, "\\'")}', '${esc(firstUrl).replace(/'/g, "\\'")}')">
+                对比竞品
+              </button>
+            </td>
+          </tr>
+        `;
+      })
+      .join("");
+  }
+
+  const pageNum = Math.floor(state.siteKwOffset / state.siteKwPageSize) + 1;
+  const totalPages = Math.max(1, Math.ceil(state.siteKwTotal / state.siteKwPageSize));
+  document.getElementById("sk-pager-info").textContent =
+    `第 ${pageNum} / ${totalPages} 页 · 共 ${state.siteKwTotal} 个关键词`;
+  document.getElementById("sk-prev-btn").disabled = state.siteKwOffset <= 0;
+  document.getElementById("sk-next-btn").disabled = state.siteKwOffset + state.siteKwPageSize >= state.siteKwTotal;
+}
+
+function pageSiteKeywords(dir) {
+  const next = state.siteKwOffset + dir * state.siteKwPageSize;
+  if (next < 0 || next >= state.siteKwTotal) return;
+  loadSiteKeywords(next);
+}
+
+async function updateSiteKwInline(kwId, payload) {
+  try {
+    const res = await api(`/api/site-keywords/${kwId}`, {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    });
+    if (res.scan) {
+      state.currentSiteScan = res.scan;
+      renderSiteScanSummary(res.scan);
+    }
+    toast("已保存修改");
+  } catch (err) {
+    toast("更新失败：" + err.message);
+  }
+}
+
+async function applyBatchSiteKw(mode) {
+  const ids = Array.from(state.siteSelectedIds);
+  if (ids.length === 0) return;
+
+  if (mode === "delete") {
+    if (!confirm(`确定删除选中的 ${ids.length} 个关键词吗？`)) return;
+    try {
+      const res = await api("/api/site-keywords/batch", {
+        method: "POST",
+        body: JSON.stringify({ ids, action: "delete" }),
+      });
+      if (res.scan) {
+        state.currentSiteScan = res.scan;
+        renderSiteScanSummary(res.scan);
+      }
+      toast(`已删除 ${res.affected} 个关键词`);
+      await loadSiteKeywords(state.siteKwOffset);
+    } catch (err) {
+      toast("删除失败：" + err.message);
+    }
+    return;
+  }
+
+  const payload = { ids, action: "update" };
+  if (mode === "category") {
+    const custom = document.getElementById("sk-batch-custom-cat").value.trim();
+    const sel = document.getElementById("sk-batch-cat").value;
+    const targetCat = custom || sel;
+    if (!targetCat) return toast("请选择目标分类或输入新分类名");
+    payload.category = targetCat;
+  } else {
+    const prio = document.getElementById("sk-batch-priority").value;
+    const st = document.getElementById("sk-batch-status").value;
+    if (!prio && !st) return toast("请至少选择词级或管理状态");
+    if (prio) payload.priority = prio;
+    if (st) payload.status = st;
+  }
+
+  try {
+    const res = await api("/api/site-keywords/batch", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+    if (res.scan) {
+      state.currentSiteScan = res.scan;
+      renderSiteScanSummary(res.scan);
+    }
+    document.getElementById("sk-batch-custom-cat").value = "";
+    toast(`已批量更新 ${res.affected} 个关键词`);
+    await loadSiteKeywords(state.siteKwOffset);
+  } catch (err) {
+    toast("批量更新失败：" + err.message);
+  }
+}
+
+function showSiteKwUrls(idx) {
+  const k = state.siteKwCache[idx];
+  if (!k) return;
+  document.getElementById("site-urls-modal-title").textContent =
+    `「${k.keyword}」分布页面（共 ${k.page_count} 页）`;
+  const urls = k.sample_urls || [];
+  const body = document.getElementById("site-urls-modal-body");
+  if (urls.length === 0) {
+    body.innerHTML = `<p style="color:var(--text-muted);">该词暂无关联页面 URL（手动规划词）。</p>`;
+  } else {
+    body.innerHTML =
+      urls
+        .map(
+          (u) => `
+          <div style="padding:10px 0;border-bottom:1px solid var(--border);">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+              <a href="${esc(u.url)}" target="_blank" style="color:var(--primary);font-weight:600;font-size:13px;word-break:break-all;">${esc(u.url)}</a>
+              <div>${renderSourcePills((u.sources || []).join(","))}</div>
+            </div>
+            <div style="font-size:12px;color:var(--text-muted);margin-top:3px;">
+              [${esc(u.category || k.category)}] ${esc(u.title || "")}
+            </div>
+          </div>
+        `
+        )
+        .join("") +
+      (k.page_count > urls.length
+        ? `<p style="font-size:12px;color:var(--text-muted);margin-top:10px;">仅展示前 ${urls.length} 个示例页面，完整明细可导出 Excel 查看。</p>`
+        : "");
+  }
+  document.getElementById("site-urls-modal").classList.add("show");
+}
+
+function openAddSiteKwModal() {
+  if (!state.currentSiteScanId) return toast("请先完成一次全站扫描");
+  document.getElementById("add-sk-kw").value = "";
+  document.getElementById("add-sk-cat").value =
+    state.siteCategory !== "all" ? state.siteCategory : "视频翻译与AI视频";
+  document.getElementById("add-sk-sub").value = "";
+  document.getElementById("add-sk-url").value = "";
+  document.getElementById("add-sk-notes").value = "";
+  document.getElementById("site-add-kw-modal").classList.add("show");
+}
+
+document.getElementById("site-add-kw-form")?.addEventListener("submit", async (e) => {
+  e.preventDefault();
+  if (!state.currentSiteScanId) return;
+  try {
+    const res = await api(`/api/site-scans/${state.currentSiteScanId}/keywords`, {
+      method: "POST",
+      body: JSON.stringify({
+        keyword: document.getElementById("add-sk-kw").value.trim(),
+        category: document.getElementById("add-sk-cat").value.trim(),
+        sub_category: document.getElementById("add-sk-sub").value.trim() || "手动归类",
+        priority: document.getElementById("add-sk-prio").value,
+        status: document.getElementById("add-sk-status").value,
+        target_url: document.getElementById("add-sk-url").value.trim(),
+        notes: document.getElementById("add-sk-notes").value.trim(),
+      }),
+    });
+    if (res.scan) {
+      state.currentSiteScan = res.scan;
+      renderSiteScanSummary(res.scan);
+    }
+    closeModal("site-add-kw-modal");
+    toast("已新增关键词并归类！");
+    await loadSiteKeywords(0);
+  } catch (err) {
+    toast("新增失败：" + err.message);
+  }
+});
+
+async function loadSitePages(offset = 0) {
+  if (!state.currentSiteScanId) return;
+  state.sitePageOffset = Math.max(0, offset);
+  const params = new URLSearchParams({
+    category: state.siteCategory || "all",
+    issue: document.getElementById("sp-issue").value,
+    search: document.getElementById("sp-search").value.trim(),
+    limit: String(state.sitePageSize),
+    offset: String(state.sitePageOffset),
+  });
+  const res = await api(`/api/site-scans/${state.currentSiteScanId}/pages?${params}`);
+  state.sitePageTotal = res.total || 0;
+  const items = res.items || [];
+  document.getElementById("sp-total-label").textContent =
+    `共 ${state.sitePageTotal} 页（分类：${state.siteCategory === "all" ? "全部" : state.siteCategory}）`;
+
+  const tbody = document.getElementById("sp-tbody");
+  if (items.length === 0) {
+    tbody.innerHTML = `<tr><td colspan="8" style="text-align:center;color:var(--text-muted);padding:26px;">当前筛选条件下暂无页面</td></tr>`;
+  } else {
+    tbody.innerHTML = items
+      .map((p) => {
+        const kws = String(p.meta_keywords || "")
+          .split(/[,，、;；|｜]+/)
+          .map((s) => s.trim())
+          .filter(Boolean);
+        const kwHtml = kws.length
+          ? kws.slice(0, 8).map((k) => `<span class="kw-chip">${esc(k)}</span>`).join("") +
+            (kws.length > 8 ? `<span class="kw-chip">+${kws.length - 8}</span>` : "")
+          : `<span style="color:var(--red);font-size:12px;">（未填 Meta Keywords）</span>`;
+        const issHtml = (p.issues || []).length
+          ? p.issues.map((i) => `<span class="badge ${p.http_status !== "200" ? "badge-red" : "badge-amber"}" style="margin:2px 2px 0 0;">${esc(i)}</span>`).join("")
+          : `<span class="badge badge-green">健康</span>`;
+        const stBadge = p.http_status === "200" ? "badge-green" : "badge-red";
+        const seedKws = (kws.slice(0, 4).join(", ") || p.h1 || p.title || "").slice(0, 80);
+        return `
+          <tr>
+            <td>
+              <div style="font-weight:600;font-size:12.5px;">${esc(p.category)}</div>
+              <div style="font-size:11.5px;color:var(--text-muted);">${esc(p.sub_category || "")}</div>
+            </td>
+            <td style="max-width:230px;word-break:break-all;">
+              <a href="${esc(p.url)}" target="_blank" style="color:var(--primary);font-size:12.5px;">${esc(p.path)}</a>
+            </td>
+            <td><span class="badge ${stBadge}">${esc(p.http_status)}</span></td>
+            <td style="max-width:240px;font-size:12.5px;">${esc(p.title || "—")}</td>
+            <td style="max-width:280px;">${kwHtml}</td>
+            <td style="max-width:190px;font-size:12.5px;">${esc(p.h1 || "—")}</td>
+            <td>${issHtml}</td>
+            <td>
+              <button type="button" class="btn btn-secondary btn-sm" style="padding:3px 8px;font-size:12px;"
+                onclick="sendSingleToNewTask('${esc(seedKws).replace(/'/g, "\\'")}', '${esc(p.url).replace(/'/g, "\\'")}')">
+                竞品对比
+              </button>
+            </td>
+          </tr>
+        `;
+      })
+      .join("");
+  }
+
+  const pageNum = Math.floor(state.sitePageOffset / state.sitePageSize) + 1;
+  const totalPages = Math.max(1, Math.ceil(state.sitePageTotal / state.sitePageSize));
+  document.getElementById("sp-pager-info").textContent =
+    `第 ${pageNum} / ${totalPages} 页 · 共 ${state.sitePageTotal} 个页面`;
+  document.getElementById("sp-prev-btn").disabled = state.sitePageOffset <= 0;
+  document.getElementById("sp-next-btn").disabled = state.sitePageOffset + state.sitePageSize >= state.sitePageTotal;
+}
+
+function pageSitePages(dir) {
+  const next = state.sitePageOffset + dir * state.sitePageSize;
+  if (next < 0 || next >= state.sitePageTotal) return;
+  loadSitePages(next);
+}
+
+function copyFilteredSiteKeywords() {
+  const kws = state.siteKwCache.map((k) => k.keyword);
+  if (!kws.length) return toast("当前列表没有可复制的关键词");
+  navigator.clipboard.writeText(kws.join("\n"));
+  toast(`已复制当前页 ${kws.length} 个 SEO 关键词到剪贴板`);
+}
+
+function sendSingleToNewTask(keywordsText, targetUrl) {
+  document.getElementById("f-name").value = `主站专项对比 - ${keywordsText.split(",")[0].trim().slice(0, 20)}`;
+  document.getElementById("f-url").value = targetUrl || "";
+  document.getElementById("f-keywords").value = keywordsText;
+  switchView("new-task");
+  toast("已带入核心词与目标页 URL，可直接开始全网竞品抓取");
+}
+
+function sendSelectedSiteKwsToNewTask() {
+  const chosen = state.siteKwCache.filter((k) => state.siteSelectedIds.has(k.id));
+  if (!chosen.length) return toast("请先勾选关键词");
+  const kws = chosen.slice(0, 6).map((k) => k.keyword);
+  const firstUrl = (chosen[0].sample_urls && chosen[0].sample_urls[0] && chosen[0].sample_urls[0].url) || "";
+  sendSingleToNewTask(kws.join(", "), firstUrl);
+}
+
+function exportSiteScanExcel() {
+  if (!state.currentSiteScanId) return;
+  window.location.href = `/api/site-scans/${state.currentSiteScanId}/export/excel`;
+}
+
+async function deleteCurrentSiteScan() {
+  if (!state.currentSiteScanId) return;
+  if (!confirm(`确定删除全站扫描快照 #${state.currentSiteScanId} 及其词库吗？`)) return;
+  await api(`/api/site-scans/${state.currentSiteScanId}`, { method: "DELETE" });
+  state.currentSiteScanId = null;
+  toast("快照已删除");
+  await loadSiteScans();
+}
+
+// ---------------- One-Click Category SEO Optimization & Replacement Advisor ----------------
+async function loadSiteOptIndex(scanId) {
+  try {
+    const res = await api(`/api/site-scans/${scanId}/optimizations`);
+    const map = {};
+    (res.items || []).forEach((it) => {
+      map[it.category] = it;
+    });
+    state.siteOptIndex = map;
+  } catch {
+    state.siteOptIndex = {};
+  }
+}
+
+function getOptTargetCategory() {
+  if (state.siteCategory && state.siteCategory !== "all") return state.siteCategory;
+  return "";
+}
+
+function updateOptCtaBar() {
+  const cat = getOptTargetCategory();
+  const titleEl = document.getElementById("opt-cta-title");
+  const descEl = document.getElementById("opt-cta-desc");
+  const btn = document.getElementById("btn-run-cat-opt");
+  const regenBtn = document.getElementById("btn-regen-cat-opt");
+  if (!btn || !titleEl) return;
+
+  if (!cat) {
+    titleEl.textContent = "✦ 请先点击上方任意一个业务分类卡片，再一键生成优化替换建议";
+    descEl.textContent = "例如点选「格式转换工具」「视频翻译与AI视频」或「文档与PDF翻译」，系统将输出旧词换新词与逐页新标题。";
+    btn.textContent = "↑ 请先点选上方业务分类";
+    btn.className = "btn btn-secondary";
+    if (regenBtn) regenBtn.style.display = "none";
+    return;
+  }
+
+  const catObj = (state.currentSiteScan?.category_stats || []).find((c) => c.category === cat);
+  const optMeta = state.siteOptIndex[cat];
+  const statHint = catObj ? `（${catObj.keyword_count} 词 · ${catObj.page_count} 页）` : "";
+  if (optMeta) {
+    titleEl.textContent = `✦ 当前已选「${cat}」${statHint} — 已生成优化方案（健康分 ${optMeta.health_score} 分）`;
+    descEl.textContent = `方案生成于 ${optMeta.updated_at || ""}，可直接查看「旧词→新词替换清单」「逐页新 TDK」或导出改版单。`;
+    btn.textContent = `✦ 查看「${cat}」优化替换方案`;
+    btn.className = "btn btn-success";
+    if (regenBtn) regenBtn.style.display = "inline-flex";
+  } else {
+    titleEl.textContent = `✦ 当前已选「${cat}」${statHint} — 可一键生成「旧词 → 新词」替换与 TDK 改版建议`;
+    descEl.textContent = "系统将自动拉取百度/Bing/360 真实热搜缺口词 + 调用大模型，约 15~25 秒输出可直接照改的方案。";
+    btn.textContent = `✦ 一键生成「${cat}」优化替换建议`;
+    btn.className = "btn btn-primary";
+    if (regenBtn) regenBtn.style.display = "none";
+  }
+}
+
+async function loadCategoryOptimizationView() {
+  if (!state.currentSiteScanId) return;
+  const cat = getOptTargetCategory();
+  const container = document.getElementById("site-opt-container");
+  if (!cat) {
+    const savedList = Object.values(state.siteOptIndex || {});
+    const quickPills = (state.currentSiteScan?.category_stats || [])
+      .map((c) => {
+        const has = state.siteOptIndex[c.category];
+        return `<button type="button" class="btn ${has ? "btn-success" : "btn-secondary"} btn-sm" onclick="selectSiteCategory('${esc(c.category).replace(/'/g, "\\'")}')">
+          ${esc(c.category)}${has ? ` (${has.health_score}分)` : ""}
+        </button>`;
+      })
+      .join("");
+    container.innerHTML = `
+      <div class="empty-state">
+        <h3>请先选择一个具体业务分类</h3>
+        <p style="margin-bottom:14px;">你当前选中了「全部业务分类」。请点击上方（或下方）任意一个具体分类卡片，即可查看或一键生成该分类的优化替换方案${savedList.length ? `（已有 ${savedList.length} 个分类生成完毕）` : ""}：</p>
+        <div class="btn-group" style="justify-content:center;">${quickPills}</div>
+      </div>
+    `;
+    return;
+  }
+  try {
+    const res = await api(
+      `/api/site-scans/${state.currentSiteScanId}/optimize?category=${encodeURIComponent(cat)}`
+    );
+    if (res.exists && res.item) {
+      state.currentOptRecord = res.item;
+      renderCategoryOptimizationReport(res.item);
+    } else {
+      state.currentOptRecord = null;
+      container.innerHTML = `
+        <div class="empty-state">
+          <h3>尚未为「${esc(cat)}」生成 SEO 优化替换建议</h3>
+          <p style="margin-bottom:14px;">点击下方按钮，系统将实时抓取百度/Bing/360 热搜词并结合 DeepSeek 大模型，输出可直接复制的「旧词→新词替换表」与逐页 TDK 改写方案（约 15~25 秒）。</p>
+          <button type="button" class="btn btn-primary" onclick="generateCategoryOptimization(true)">✦ 立即生成「${esc(cat)}」优化替换建议</button>
+        </div>
+      `;
+    }
+  } catch (err) {
+    container.innerHTML = `<div class="empty-state"><p style="color:var(--red);">加载失败：${esc(err.message)}</p></div>`;
+  }
+}
+
+async function generateCategoryOptimization(forceRegen = false) {
+  if (!state.currentSiteScanId) return toast("请先完成一次全站扫描");
+  const cat = getOptTargetCategory();
+  if (!cat) {
+    toast("请先点击上方任意一个业务分类卡片（如「格式转换工具」「视频翻译与AI视频」）");
+    const grid = document.getElementById("site-cat-grid");
+    if (grid) grid.scrollIntoView({ behavior: "smooth", block: "center" });
+    return;
+  }
+
+  // Switch to optimization tab immediately
+  const optTabBtn = document.querySelector('#site-tabs-card [data-tab="tab-site-optimize"]');
+  if (optTabBtn && !optTabBtn.classList.contains("active")) {
+    optTabBtn.click();
+  }
+
+  // If already generated and user clicked view (not forceRegen), show saved report immediately
+  if (!forceRegen && state.siteOptIndex[cat]) {
+    await loadCategoryOptimizationView();
+    return;
+  }
+
+  const btn = document.getElementById("btn-run-cat-opt");
+  const container = document.getElementById("site-opt-container");
+  btn.disabled = true;
+  btn.textContent = `正在分析「${cat}」...`;
+  container.innerHTML = `
+    <div class="empty-state" style="padding:36px 20px;">
+      <h3>✦ 正在为「${esc(cat)}」生成 SEO 优化与替换建议...</h3>
+      <p style="margin-top:8px;">① 分析 6 大 SEO 词型健康度 → ② 实时拉取百度/Bing/360 真实热搜缺口词 → ③ 调用大模型编写逐页新旧替换方案（约 15~25 秒）</p>
+    </div>
+  `;
+
+  try {
+    const res = await api(`/api/site-scans/${state.currentSiteScanId}/optimize`, {
+      method: "POST",
+      body: JSON.stringify({ category: cat, fetch_market_hot: true }),
+    });
+    state.currentOptRecord = res.item;
+    await loadSiteOptIndex(state.currentSiteScanId);
+    renderSiteScanSummary(state.currentSiteScan);
+    renderCategoryOptimizationReport(res.item);
+    toast(`「${cat}」SEO 优化替换建议已生成！`);
+  } catch (err) {
+    container.innerHTML = `<div class="empty-state"><p style="color:var(--red);">生成失败：${esc(err.message)}</p></div>`;
+    toast("生成失败：" + err.message);
+  } finally {
+    btn.disabled = false;
+    updateOptCtaBar();
+  }
+}
+
+function copyTextQuick(text, label = "内容") {
+  navigator.clipboard.writeText(text || "");
+  toast(`已复制${label}到剪贴板`);
+}
+
+function copyOptTdkCard(idx) {
+  const p = (state.currentOptRecord?.report?.page_tdk_rewrites || [])[idx];
+  if (!p) return;
+  const text = [
+    `URL: ${p.url || ""}`,
+    `Title: ${p.suggested_title || ""}`,
+    `Meta Keywords: ${p.suggested_keywords || ""}`,
+    `Meta Description: ${p.suggested_description || ""}`,
+    `H1: ${p.suggested_h1 || ""}`,
+  ].join("\n");
+  copyTextQuick(text, "整页新 TDK");
+}
+
+async function applyRecommendedAddsToInventory() {
+  const rec = state.currentOptRecord;
+  if (!rec || !rec.report || !(rec.report.add_list || []).length) {
+    return toast("暂无可导入的新增建议词");
+  }
+  try {
+    const res = await api(`/api/site-scans/${state.currentSiteScanId}/optimize/apply-adds`, {
+      method: "POST",
+      body: JSON.stringify({
+        category: rec.category,
+        items: rec.report.add_list,
+      }),
+    });
+    if (res.scan) {
+      state.currentSiteScan = res.scan;
+      renderSiteScanSummary(res.scan);
+    }
+    toast(`已将 ${res.added} 个建议高价值词写入「${rec.category}」词库（状态：规划待上线）！`);
+  } catch (err) {
+    toast("写入失败：" + err.message);
+  }
+}
+
+function exportCategoryOptExcel() {
+  const rec = state.currentOptRecord;
+  if (!rec) return;
+  window.location.href = `/api/site-scans/${state.currentSiteScanId}/optimize/export/excel?category=${encodeURIComponent(rec.category)}`;
+}
+
+function renderCategoryOptimizationReport(rec) {
+  const r = rec.report || {};
+  const cat = rec.category || r.category || "";
+  const score = r.health_score ?? rec.health_score ?? 0;
+  const scoreColor = score >= 80 ? "#34d399" : score >= 60 ? "#fbbf24" : "#f87171";
+
+  const typeCardsHtml = (r.keyword_type_advice || [])
+    .map((t) => {
+      const isBad = /不足|偏少|清理|调整|缺/.test(t.status || "");
+      const badgeCls = isBad ? "badge-amber" : "badge-green";
+      return `
+        <div class="opt-type-card">
+          <div class="opt-type-card-top">
+            <span>${esc(t.type)} <small style="color:var(--primary);">(${t.count ?? 0}词 · ${t.pct ?? 0}%)</small></span>
+            <span class="badge ${badgeCls}">${esc(t.status || "正常")}</span>
+          </div>
+          <p>${esc(t.tip || "")}</p>
+        </div>
+      `;
+    })
+    .join("");
+
+  const replaceRowsHtml = (r.replace_list || [])
+    .map(
+      (item, idx) => `
+      <tr>
+        <td>${idx + 1}</td>
+        <td><span class="badge badge-red" style="font-size:12px;">${esc(item.old_keyword)}</span></td>
+        <td><span class="badge badge-green" style="font-size:12px;">${esc(item.new_keyword)}</span></td>
+        <td><span class="src-pill src-meta">${esc(item.keyword_type || "业务功能词")}</span></td>
+        <td><span class="badge ${(item.priority || "").includes("P0") ? "badge-red" : "badge-amber"}">${esc(item.priority || "P1")}</span></td>
+        <td style="max-width:210px;word-break:break-all;font-size:12px;">
+          ${item.target_url ? `<a href="${esc(item.target_url)}" target="_blank" style="color:var(--primary);">${esc(item.target_url.replace(/^https?:\/\/[^/]+/, "") || "/")}</a>` : "—"}
+        </td>
+        <td style="font-size:12.5px;">${esc(item.reason || "")}</td>
+        <td>
+          <button type="button" class="btn btn-secondary btn-sm" style="padding:3px 8px;font-size:11.5px;"
+            onclick="copyTextQuick('${esc(item.new_keyword).replace(/'/g, "\\'")}', '建议新词')">复制新词</button>
+        </td>
+      </tr>
+    `
+    )
+    .join("");
+
+  const addRowsHtml = (r.add_list || [])
+    .map(
+      (item, idx) => `
+      <tr>
+        <td>${idx + 1}</td>
+        <td><strong>${esc(item.keyword)}</strong></td>
+        <td><span class="src-pill src-title">${esc(item.keyword_type || "业务功能词")}</span></td>
+        <td><span class="badge ${(item.priority || "").includes("P0") ? "badge-red" : "badge-amber"}">${esc(item.priority || "P1")}</span></td>
+        <td style="font-size:12px;">${esc(item.placement || "Title + Meta")}</td>
+        <td style="max-width:210px;word-break:break-all;font-size:12px;">
+          ${(item.recommended_url || "").startsWith("http")
+            ? `<a href="${esc(item.recommended_url)}" target="_blank" style="color:var(--primary);">${esc(item.recommended_url.replace(/^https?:\/\/[^/]+/, "") || "/")}</a>`
+            : esc(item.recommended_url || "—")}
+        </td>
+        <td style="font-size:12.5px;">${esc(item.reason || "")}</td>
+      </tr>
+    `
+    )
+    .join("");
+
+  const tdkCardsHtml = (r.page_tdk_rewrites || [])
+    .map(
+      (p, idx) => `
+      <div class="tdk-rewrite-card">
+        <div class="tdk-rewrite-head">
+          <div>
+            <strong>页面 #${idx + 1}：</strong>
+            <a href="${esc(p.url)}" target="_blank" style="color:var(--primary);font-weight:600;font-size:13px;">${esc(p.url)}</a>
+            <span class="badge badge-amber" style="margin-left:8px;">${esc(p.issue || "建议优化")}</span>
+          </div>
+          <div class="btn-group">
+            <button type="button" class="btn btn-secondary btn-sm" onclick="copyOptTdkCard(${idx})">📋 一键复制整页新 TDK</button>
+          </div>
+        </div>
+        <div class="diff-box">
+          <div class="diff-old">
+            <div class="diff-tag"><span>❌ 当前线上 TDK</span></div>
+            <div style="margin-bottom:6px;"><strong>Title：</strong>${esc(p.current_title || "（空）")}</div>
+            <div><strong>Keywords：</strong>${esc(p.current_keywords || "（未填写）")}</div>
+          </div>
+          <div class="diff-new">
+            <div class="diff-tag"><span>✅ 建议替换后 TDK（直接照抄上线）</span></div>
+            <div style="margin-bottom:5px;"><strong>Title：</strong>${esc(p.suggested_title || "")}</div>
+            <div style="margin-bottom:5px;"><strong>Keywords：</strong>${esc(p.suggested_keywords || "")}</div>
+            <div style="margin-bottom:5px;"><strong>Description：</strong>${esc(p.suggested_description || "")}</div>
+            <div><strong>H1：</strong>${esc(p.suggested_h1 || "")}</div>
+          </div>
+        </div>
+        <div style="font-size:12.5px;color:#475569;">💡 <strong>改写理由：</strong>${esc(p.reason || "")}</div>
+      </div>
+    `
+    )
+    .join("");
+
+  const checklistHtml = (r.action_checklist || [])
+    .map((step) => `<li style="margin-bottom:6px;font-size:13px;">${esc(step)}</li>`)
+    .join("");
+
+  const marketHotHtml = (r.market_gaps || []).length
+    ? `
+      <div style="margin-top:12px;padding:12px 14px;background:#f8fafc;border:1px solid var(--border);border-radius:9px;">
+        <div style="font-size:12.5px;font-weight:700;margin-bottom:6px;color:#334155;">
+          🔍 刚从百度/Bing/360 实时抓到的「用户真正在搜、本分类未覆盖」热词（词根：${esc((r.market_seeds || []).join("、"))}）：
+        </div>
+        <div>
+          ${(r.market_gaps || [])
+            .slice(0, 20)
+            .map((g) => `<span class="kw-chip"><strong>${esc(g.keyword)}</strong> · ${esc(g.keyword_type)}</span>`)
+            .join("")}
+        </div>
+      </div>
+    `
+    : "";
+
+  document.getElementById("site-opt-container").innerHTML = `
+    <div class="opt-banner">
+      <div class="opt-score-ring" style="border-color:${scoreColor};">
+        <strong style="color:${scoreColor};">${score}</strong>
+        <span>SEO 健康分</span>
+      </div>
+      <div style="flex:1;min-width:260px;">
+        <div style="font-size:16px;font-weight:700;margin-bottom:6px;">
+          「${esc(cat)}」一键 SEO 诊断与替换方案
+          <span style="font-size:12px;font-weight:500;color:#93c5fd;margin-left:8px;">引擎：${esc(r.model || rec.model || "")} · 更新于 ${esc(rec.updated_at || "")}</span>
+        </div>
+        <div style="font-size:13.5px;line-height:1.6;color:#e2e8f0;">${esc(r.diagnosis_summary || "")}</div>
+        ${r.llm_error ? `<div style="font-size:12px;color:#fca5a5;margin-top:4px;">注：大模型调用异常已自动回退规则引擎（${esc(r.llm_error)}）</div>` : ""}
+      </div>
+      <div class="btn-group">
+        <button type="button" class="btn btn-success btn-sm" onclick="exportCategoryOptExcel()">⬇ 导出本分类改版单 Excel</button>
+        <button type="button" class="btn btn-secondary btn-sm" onclick="generateCategoryOptimization(true)">↻ 重新生成</button>
+      </div>
+    </div>
+
+    <div class="opt-section-title"><span>① 6 大 SEO 词型结构诊断（一看就懂哪里缺词、哪里冗余）</span></div>
+    <div class="opt-type-grid">${typeCardsHtml}</div>
+
+    <div class="opt-section-title">
+      <span>② 🔴 旧词替换清单（删掉错位/泛用词 → 换成精准转化词）</span>
+      <span style="font-size:12px;font-weight:500;color:var(--text-muted);">共 ${(r.replace_list || []).length} 条替换建议</span>
+    </div>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>#</th>
+            <th>原旧词（建议删/换）</th>
+            <th>建议替换为新词</th>
+            <th>新词 SEO 词型</th>
+            <th>优先级</th>
+            <th>对应页面</th>
+            <th>替换理由（大白话）</th>
+            <th>操作</th>
+          </tr>
+        </thead>
+        <tbody>${replaceRowsHtml || '<tr><td colspan="8" style="text-align:center;color:var(--text-muted);padding:18px;">暂无旧词替换项</td></tr>'}</tbody>
+      </table>
+    </div>
+
+    <div class="opt-section-title">
+      <span>③ 🟡 缺失高价值词补齐清单（优先融入业务功能词 / 长尾词 / 教程词）</span>
+      <div class="btn-group">
+        <button type="button" class="btn btn-primary btn-sm" onclick="applyRecommendedAddsToInventory()">＋ 一键全部加入本分类待上线词库</button>
+      </div>
+    </div>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>#</th>
+            <th>建议新增词</th>
+            <th>SEO 词型</th>
+            <th>优先级</th>
+            <th>建议摆放位置</th>
+            <th>建议承载页</th>
+            <th>流量价值说明</th>
+          </tr>
+        </thead>
+        <tbody>${addRowsHtml || '<tr><td colspan="7" style="text-align:center;color:var(--text-muted);padding:18px;">暂无新增词项</td></tr>'}</tbody>
+      </table>
+    </div>
+    ${marketHotHtml}
+
+    <div class="opt-section-title">
+      <span>④ 🟢 逐页 TDK 修改前后对照表（开发/运营直接照抄替换）</span>
+      <span style="font-size:12px;font-weight:500;color:var(--text-muted);">共 ${(r.page_tdk_rewrites || []).length} 个重点改写页面</span>
+    </div>
+    ${tdkCardsHtml || '<p style="color:var(--text-muted);font-size:13px;">本分类暂无紧急 TDK 改写页。</p>'}
+
+    ${checklistHtml ? `
+      <div class="opt-section-title"><span>⑤ 落地执行 3 步走</span></div>
+      <div style="background:#f8fafc;border:1px solid var(--border);border-radius:10px;padding:14px 20px;">
+        <ol style="padding-left:18px;color:#1e293b;">${checklistHtml}</ol>
+      </div>
+    ` : ""}
+  `;
+}
+
 // Init
 (async function init() {
   await loadProviders();
-  await Promise.all([loadSettings(), loadTaskList(), loadMonitors()]);
+  await Promise.all([loadSettings(), loadTaskList(), loadMonitors(), loadSiteScans()]);
 })();

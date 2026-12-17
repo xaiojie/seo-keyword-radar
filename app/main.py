@@ -12,7 +12,7 @@ from fastapi.responses import FileResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from . import db, excel_exporter, llm_advisor, runner, serp
+from . import category_optimizer, db, excel_exporter, llm_advisor, runner, serp, site_scanner
 
 # Fix httpx URL parser crash on macOS when NO_PROXY contains unbracketed IPv6 "::1"
 for _env_k in ("NO_PROXY", "no_proxy"):
@@ -122,6 +122,49 @@ class TestLlmReq(BaseModel):
 
 class ToMonitorReq(BaseModel):
     interval_hours: int = Field(default=168, ge=1, le=720)
+
+
+class SiteScanCreateReq(BaseModel):
+    site_url: str = Field(default="https://www.fanyiyun.com/")
+    max_pages: int = Field(default=1200, ge=10, le=3000)
+
+
+class SiteKeywordCreateReq(BaseModel):
+    keyword: str = Field(..., min_length=1, max_length=80)
+    category: str = Field(default="首页与品牌总览")
+    sub_category: str = Field(default="手动归类")
+    priority: str = Field(default="核心大词")
+    status: str = Field(default="规划待上线")
+    notes: str = Field(default="")
+    target_url: str = Field(default="")
+
+
+class SiteKeywordPatchReq(BaseModel):
+    keyword: Optional[str] = None
+    category: Optional[str] = None
+    sub_category: Optional[str] = None
+    priority: Optional[str] = None
+    status: Optional[str] = None
+    notes: Optional[str] = None
+
+
+class SiteKeywordBatchReq(BaseModel):
+    ids: List[int] = Field(..., min_items=1)
+    action: str = Field(default="update")  # update | delete
+    category: Optional[str] = None
+    sub_category: Optional[str] = None
+    priority: Optional[str] = None
+    status: Optional[str] = None
+
+
+class CategoryOptimizeReq(BaseModel):
+    category: str = Field(..., min_length=1, max_length=80)
+    fetch_market_hot: bool = Field(default=True)
+
+
+class ApplyCategoryAddsReq(BaseModel):
+    category: str = Field(..., min_length=1, max_length=80)
+    items: List[Dict[str, Any]] = Field(..., min_items=1)
 
 
 # ---------------- Routes ----------------
@@ -414,6 +457,99 @@ async def api_export_excel(task_id: int):
     )
 
 
+@app.post("/api/site-scans/{scan_id}/reclassify-types")
+async def api_reclassify_site_types(scan_id: int):
+    if not db.get_site_scan(scan_id):
+        raise HTTPException(404, "全站扫描记录不存在")
+    scan = db.reclassify_site_scan_keyword_types(scan_id, site_scanner.classify_keyword_priority)
+    return {"ok": True, "scan": scan}
+
+
+@app.get("/api/site-scans/{scan_id}/optimizations")
+async def api_list_site_optimizations(scan_id: int):
+    if not db.get_site_scan(scan_id):
+        raise HTTPException(404, "全站扫描记录不存在")
+    return {"items": db.list_site_category_optimizations(scan_id)}
+
+
+@app.get("/api/site-scans/{scan_id}/optimize")
+async def api_get_site_optimization(scan_id: int, category: str = Query(..., min_length=1)):
+    if not db.get_site_scan(scan_id):
+        raise HTTPException(404, "全站扫描记录不存在")
+    rec = db.get_site_category_optimization(scan_id, category)
+    return {"exists": bool(rec), "item": rec}
+
+
+@app.post("/api/site-scans/{scan_id}/optimize")
+async def api_generate_site_optimization(scan_id: int, req: CategoryOptimizeReq):
+    scan = db.get_site_scan(scan_id)
+    if not scan:
+        raise HTTPException(404, "全站扫描记录不存在")
+    cat = req.category.strip()
+    kws = db.get_site_keywords(scan_id=scan_id, category=cat, limit=5000, offset=0)["items"]
+    pages = db.get_site_pages(scan_id=scan_id, category=cat, limit=2000, offset=0)["items"]
+    if not kws and not pages:
+        raise HTTPException(400, f"分类「{cat}」暂无关键词或页面数据")
+
+    settings = db.get_settings()
+    report = await category_optimizer.generate_category_optimization(
+        scan=scan,
+        category=cat,
+        keywords=kws,
+        pages=pages,
+        settings=settings,
+        fetch_market_hot=req.fetch_market_hot,
+    )
+    saved = db.save_site_category_optimization(scan_id, cat, report)
+    return {"ok": True, "item": saved}
+
+
+@app.post("/api/site-scans/{scan_id}/optimize/apply-adds")
+async def api_apply_optimization_adds(scan_id: int, req: ApplyCategoryAddsReq):
+    if not db.get_site_scan(scan_id):
+        raise HTTPException(404, "全站扫描记录不存在")
+    existing = {
+        (k["keyword"] or "").strip().lower()
+        for k in db.get_site_keywords(scan_id=scan_id, category=req.category, limit=5000, offset=0)["items"]
+    }
+    added = 0
+    for it in req.items:
+        kw = str(it.get("keyword") or "").strip()
+        if not kw or kw.lower() in existing:
+            continue
+        db.add_manual_site_keyword(
+            scan_id=scan_id,
+            keyword=kw,
+            category=req.category,
+            sub_category=str(it.get("placement") or "AI建议补齐"),
+            priority=str(it.get("keyword_type") or "业务功能词"),
+            status="规划待上线",
+            notes=str(it.get("reason") or "AI一键建议补齐")[:120],
+            target_url=str(it.get("recommended_url") or ""),
+        )
+        existing.add(kw.lower())
+        added += 1
+    return {"ok": True, "added": added, "scan": db.get_site_scan(scan_id)}
+
+
+@app.get("/api/site-scans/{scan_id}/optimize/export/excel")
+async def api_export_category_opt_excel(scan_id: int, category: str = Query(..., min_length=1)):
+    scan = db.get_site_scan(scan_id)
+    if not scan:
+        raise HTTPException(404, "全站扫描记录不存在")
+    rec = db.get_site_category_optimization(scan_id, category)
+    if not rec:
+        raise HTTPException(404, f"尚未为分类「{category}」生成优化建议")
+    data = excel_exporter.build_category_optimization_excel_bytes(scan, rec)
+    fname = f"SEO分类优化改版单_{category}_#{scan_id}.xlsx"
+    encoded = urllib.parse.quote(fname)
+    return Response(
+        content=data,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f"attachment; filename*=UTF-8''{encoded}"},
+    )
+
+
 # --- Monitors ---
 @app.get("/api/monitors")
 async def api_list_monitors():
@@ -470,3 +606,280 @@ async def api_run_monitor_now(monitor_id: int):
         raise HTTPException(404, "监控计划不存在")
     task_id = await runner.trigger_monitor_run(monitor_id)
     return {"ok": True, "task_id": task_id}
+
+
+# --- Site-wide SEO Keyword Inventory & Category Management ---
+@app.get("/api/site-scans")
+async def api_list_site_scans(limit: int = Query(default=20, ge=1, le=100)):
+    return {"items": db.list_site_scans(limit=limit)}
+
+
+@app.post("/api/site-scans")
+async def api_create_site_scan(req: SiteScanCreateReq):
+    norm_url = site_scanner.normalize_site_url(req.site_url)
+    domain = urllib.parse.urlparse(norm_url).netloc
+    scan_id = db.create_site_scan(site_url=norm_url, domain=domain)
+    runner.schedule_site_scan_background(scan_id, max_pages=req.max_pages)
+    return db.get_site_scan(scan_id)
+
+
+@app.get("/api/site-scans/{scan_id}")
+async def api_get_site_scan(scan_id: int):
+    s = db.get_site_scan(scan_id)
+    if not s:
+        raise HTTPException(404, "全站扫描记录不存在")
+    return s
+
+
+@app.delete("/api/site-scans/{scan_id}")
+async def api_delete_site_scan(scan_id: int):
+    ok = db.delete_site_scan(scan_id)
+    if not ok:
+        raise HTTPException(404, "全站扫描记录不存在")
+    return {"ok": True}
+
+
+@app.get("/api/site-scans/{scan_id}/stream")
+async def api_stream_site_scan(scan_id: int):
+    s = db.get_site_scan(scan_id)
+    if not s:
+        raise HTTPException(404, "全站扫描记录不存在")
+
+    async def event_gen():
+        init_payload = {
+            "scan_id": scan_id,
+            "status": s["status"],
+            "progress": s["progress"],
+            "message": s["progress_msg"],
+        }
+        yield f"data: {json.dumps(init_payload, ensure_ascii=False)}\n\n"
+        if s["status"] in ("completed", "failed"):
+            return
+
+        q = runner.subscribe_site_scan(scan_id)
+        try:
+            while True:
+                try:
+                    msg = await asyncio.wait_for(q.get(), timeout=15.0)
+                    yield f"data: {json.dumps(msg, ensure_ascii=False)}\n\n"
+                    if msg.get("status") in ("completed", "failed"):
+                        break
+                except asyncio.TimeoutError:
+                    cur = db.get_site_scan(scan_id)
+                    if not cur:
+                        break
+                    hb = {
+                        "scan_id": scan_id,
+                        "status": cur["status"],
+                        "progress": cur["progress"],
+                        "message": cur["progress_msg"],
+                    }
+                    yield f"data: {json.dumps(hb, ensure_ascii=False)}\n\n"
+                    if cur["status"] in ("completed", "failed"):
+                        break
+        finally:
+            runner.unsubscribe_site_scan(scan_id, q)
+
+    return StreamingResponse(event_gen(), media_type="text/event-stream")
+
+
+@app.get("/api/site-scans/{scan_id}/keywords")
+async def api_site_scan_keywords(
+    scan_id: int,
+    category: str = "all",
+    source: str = "all",
+    priority: str = "all",
+    status: str = "all",
+    search: str = "",
+    sort_by: str = "default",
+    limit: int = Query(default=200, ge=1, le=2000),
+    offset: int = Query(default=0, ge=0),
+):
+    if not db.get_site_scan(scan_id):
+        raise HTTPException(404, "全站扫描记录不存在")
+    return db.get_site_keywords(
+        scan_id=scan_id,
+        category=category,
+        source=source,
+        priority=priority,
+        status=status,
+        search=search,
+        sort_by=sort_by,
+        limit=limit,
+        offset=offset,
+    )
+
+
+@app.post("/api/site-scans/{scan_id}/keywords")
+async def api_add_site_keyword(scan_id: int, req: SiteKeywordCreateReq):
+    if not db.get_site_scan(scan_id):
+        raise HTTPException(404, "全站扫描记录不存在")
+    item = db.add_manual_site_keyword(
+        scan_id=scan_id,
+        keyword=req.keyword,
+        category=req.category,
+        sub_category=req.sub_category,
+        priority=req.priority,
+        status=req.status,
+        notes=req.notes,
+        target_url=req.target_url,
+    )
+    return {"item": item, "scan": db.get_site_scan(scan_id)}
+
+
+@app.patch("/api/site-keywords/{kw_id}")
+async def api_patch_site_keyword(kw_id: int, req: SiteKeywordPatchReq):
+    updates = {k: v for k, v in req.dict().items() if v is not None}
+    item = db.update_site_keyword(kw_id, updates)
+    if not item:
+        raise HTTPException(404, "关键词记录不存在")
+    return {"item": item, "scan": db.get_site_scan(item["scan_id"])}
+
+
+@app.post("/api/site-keywords/batch")
+async def api_batch_site_keywords(req: SiteKeywordBatchReq):
+    res = db.batch_update_site_keywords(
+        ids=req.ids,
+        action=req.action,
+        category=req.category,
+        sub_category=req.sub_category,
+        priority=req.priority,
+        status=req.status,
+    )
+    if not res.get("ok"):
+        raise HTTPException(400, "未找到可更新的关键词或未指定修改项")
+    scan = db.get_site_scan(res["scan_ids"][0]) if res.get("scan_ids") else None
+    return {**res, "scan": scan}
+
+
+@app.get("/api/site-scans/{scan_id}/pages")
+async def api_site_scan_pages(
+    scan_id: int,
+    category: str = "all",
+    issue: str = "all",
+    search: str = "",
+    limit: int = Query(default=150, ge=1, le=1500),
+    offset: int = Query(default=0, ge=0),
+):
+    if not db.get_site_scan(scan_id):
+        raise HTTPException(404, "全站扫描记录不存在")
+    return db.get_site_pages(
+        scan_id=scan_id,
+        category=category,
+        issue=issue,
+        search=search,
+        limit=limit,
+        offset=offset,
+    )
+
+
+@app.get("/api/site-scans/{scan_id}/export/excel")
+async def api_export_site_scan_excel(scan_id: int):
+    scan = db.get_site_scan(scan_id)
+    if not scan:
+        raise HTTPException(404, "全站扫描记录不存在")
+    if scan["status"] != "completed":
+        raise HTTPException(400, "全站扫描尚未完成，暂无法导出 Excel")
+    keywords = db.get_all_site_keywords(scan_id)
+    pages = db.get_all_site_pages(scan_id)
+    data = excel_exporter.build_site_scan_excel_bytes(scan, keywords, pages)
+    fname = f"全站SEO关键词归类_{scan['domain']}_#{scan_id}.xlsx"
+    encoded = urllib.parse.quote(fname)
+    return Response(
+        content=data,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f"attachment; filename*=UTF-8''{encoded}"},
+    )
+
+
+@app.post("/api/site-scans/{scan_id}/reclassify-types")
+async def api_reclassify_site_types(scan_id: int):
+    if not db.get_site_scan(scan_id):
+        raise HTTPException(404, "全站扫描记录不存在")
+    scan = db.reclassify_site_scan_keyword_types(scan_id, site_scanner.classify_keyword_priority)
+    return {"ok": True, "scan": scan}
+
+
+@app.get("/api/site-scans/{scan_id}/optimizations")
+async def api_list_site_optimizations(scan_id: int):
+    if not db.get_site_scan(scan_id):
+        raise HTTPException(404, "全站扫描记录不存在")
+    return {"items": db.list_site_category_optimizations(scan_id)}
+
+
+@app.get("/api/site-scans/{scan_id}/optimize")
+async def api_get_site_optimization(scan_id: int, category: str = Query(..., min_length=1)):
+    if not db.get_site_scan(scan_id):
+        raise HTTPException(404, "全站扫描记录不存在")
+    rec = db.get_site_category_optimization(scan_id, category)
+    return {"exists": bool(rec), "item": rec}
+
+
+@app.post("/api/site-scans/{scan_id}/optimize")
+async def api_generate_site_optimization(scan_id: int, req: CategoryOptimizeReq):
+    scan = db.get_site_scan(scan_id)
+    if not scan:
+        raise HTTPException(404, "全站扫描记录不存在")
+    cat = req.category.strip()
+    kws = db.get_site_keywords(scan_id=scan_id, category=cat, limit=5000, offset=0)["items"]
+    pages = db.get_site_pages(scan_id=scan_id, category=cat, limit=2000, offset=0)["items"]
+    if not kws and not pages:
+        raise HTTPException(400, f"分类「{cat}」暂无关键词或页面数据")
+
+    settings = db.get_settings()
+    report = await category_optimizer.generate_category_optimization(
+        scan=scan,
+        category=cat,
+        keywords=kws,
+        pages=pages,
+        settings=settings,
+        fetch_market_hot=req.fetch_market_hot,
+    )
+    saved = db.save_site_category_optimization(scan_id, cat, report)
+    return {"ok": True, "item": saved}
+
+
+@app.post("/api/site-scans/{scan_id}/optimize/apply-adds")
+async def api_apply_optimization_adds(scan_id: int, req: ApplyCategoryAddsReq):
+    if not db.get_site_scan(scan_id):
+        raise HTTPException(404, "全站扫描记录不存在")
+    existing = {
+        (k["keyword"] or "").strip().lower()
+        for k in db.get_site_keywords(scan_id=scan_id, category=req.category, limit=5000, offset=0)["items"]
+    }
+    added = 0
+    for it in req.items:
+        kw = str(it.get("keyword") or "").strip()
+        if not kw or kw.lower() in existing:
+            continue
+        db.add_manual_site_keyword(
+            scan_id=scan_id,
+            keyword=kw,
+            category=req.category,
+            sub_category=str(it.get("placement") or "AI建议补齐"),
+            priority=str(it.get("keyword_type") or "业务功能词"),
+            status="规划待上线",
+            notes=str(it.get("reason") or "AI一键建议补齐")[:120],
+            target_url=str(it.get("recommended_url") or ""),
+        )
+        existing.add(kw.lower())
+        added += 1
+    return {"ok": True, "added": added, "scan": db.get_site_scan(scan_id)}
+
+
+@app.get("/api/site-scans/{scan_id}/optimize/export/excel")
+async def api_export_category_opt_excel(scan_id: int, category: str = Query(..., min_length=1)):
+    scan = db.get_site_scan(scan_id)
+    if not scan:
+        raise HTTPException(404, "全站扫描记录不存在")
+    rec = db.get_site_category_optimization(scan_id, category)
+    if not rec:
+        raise HTTPException(404, f"尚未为分类「{category}」生成优化建议")
+    data = excel_exporter.build_category_optimization_excel_bytes(scan, rec)
+    fname = f"SEO分类优化改版单_{category}_#{scan_id}.xlsx"
+    encoded = urllib.parse.quote(fname)
+    return Response(
+        content=data,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f"attachment; filename*=UTF-8''{encoded}"},
+    )

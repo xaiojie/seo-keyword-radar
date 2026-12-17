@@ -7,10 +7,11 @@ from typing import Any, Dict, List, Set
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.interval import IntervalTrigger
 
-from . import crawler, db, llm_advisor, serp
+from . import crawler, db, llm_advisor, serp, site_scanner
 
-# In-memory SSE subscriber queues keyed by task_id
+# In-memory SSE subscriber queues keyed by task_id / scan_id
 _SUBSCRIBERS: Dict[int, Set[asyncio.Queue]] = {}
+_SITE_SCAN_SUBSCRIBERS: Dict[int, Set[asyncio.Queue]] = {}
 _SCHEDULER: AsyncIOScheduler = AsyncIOScheduler()
 
 
@@ -158,6 +159,79 @@ async def execute_task(task_id: int) -> None:
 
 def schedule_task_background(task_id: int) -> None:
     asyncio.create_task(execute_task(task_id))
+
+
+def subscribe_site_scan(scan_id: int) -> asyncio.Queue:
+    q: asyncio.Queue = asyncio.Queue(maxsize=100)
+    _SITE_SCAN_SUBSCRIBERS.setdefault(scan_id, set()).add(q)
+    return q
+
+
+def unsubscribe_site_scan(scan_id: int, q: asyncio.Queue) -> None:
+    subs = _SITE_SCAN_SUBSCRIBERS.get(scan_id)
+    if subs and q in subs:
+        subs.remove(q)
+
+
+def _publish_site_scan(scan_id: int, payload: Dict[str, Any]) -> None:
+    for q in list(_SITE_SCAN_SUBSCRIBERS.get(scan_id, set())):
+        try:
+            q.put_nowait(payload)
+        except asyncio.QueueFull:
+            pass
+
+
+async def execute_site_scan(scan_id: int, max_pages: int = 1200) -> None:
+    scan = db.get_site_scan(scan_id)
+    if not scan:
+        return
+
+    async def progress_cb(pct: int, msg: str, status: str = "running") -> None:
+        db.update_site_scan_progress(scan_id, pct, msg, status=status)
+        _publish_site_scan(
+            scan_id,
+            {"scan_id": scan_id, "status": status, "progress": pct, "message": msg},
+        )
+
+    try:
+        await progress_cb(2, f"开始扫描全站：{scan['site_url']}", "running")
+        result = await site_scanner.run_full_site_scan(
+            site_url=scan["site_url"],
+            max_pages=max_pages,
+            progress_cb=lambda p, m: progress_cb(p, m),
+        )
+        db.complete_site_scan(
+            scan_id=scan_id,
+            summary=result["summary"],
+            category_stats=result["category_stats"],
+            pages=result["pages"],
+            keywords=result["keywords"],
+        )
+        _publish_site_scan(
+            scan_id,
+            {
+                "scan_id": scan_id,
+                "status": "completed",
+                "progress": 100,
+                "message": "全站 SEO 关键词扫描与归类已完成",
+            },
+        )
+    except Exception as e:
+        err = str(e)[:300]
+        db.fail_site_scan(scan_id, err)
+        _publish_site_scan(
+            scan_id,
+            {
+                "scan_id": scan_id,
+                "status": "failed",
+                "progress": 100,
+                "message": f"扫描失败：{err}",
+            },
+        )
+
+
+def schedule_site_scan_background(scan_id: int, max_pages: int = 1200) -> None:
+    asyncio.create_task(execute_site_scan(scan_id, max_pages=max_pages))
 
 
 async def trigger_monitor_run(monitor_id: int) -> int:
