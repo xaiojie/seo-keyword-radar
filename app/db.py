@@ -218,12 +218,44 @@ def init_db() -> None:
                 UNIQUE(scan_id, category),
                 FOREIGN KEY (scan_id) REFERENCES site_scans(id) ON DELETE CASCADE
             );
+
+            CREATE TABLE IF NOT EXISTS users (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                username TEXT NOT NULL UNIQUE,
+                password_hash TEXT NOT NULL,
+                role TEXT NOT NULL DEFAULT 'member',
+                enabled INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS sessions (
+                token TEXT PRIMARY KEY,
+                username TEXT NOT NULL,
+                expires_at REAL NOT NULL,
+                created_at TEXT NOT NULL,
+                FOREIGN KEY (username) REFERENCES users(username) ON DELETE CASCADE
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_sessions_exp ON sessions(expires_at);
             """
         )
         for k, v in DEFAULT_SETTINGS.items():
             conn.execute(
                 "INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)", (k, v)
             )
+        # Seed preset accounts (salted PBKDF2 hashes, never overwrites customized passwords)
+        from . import auth
+        ts = now_str()
+        for uname, pw_hash in auth.PRESET_USER_HASHES.items():
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO users (username, password_hash, role, enabled, created_at, updated_at)
+                VALUES (?, ?, 'admin', 1, ?, ?)
+                """,
+                (uname, pw_hash, ts, ts),
+            )
+        conn.execute("DELETE FROM sessions WHERE expires_at < ?", (time.time(),))
 
 
 # ---------------- Settings ----------------
@@ -1178,3 +1210,75 @@ def reclassify_site_scan_keyword_types(scan_id: int, classifier_fn) -> Optional[
             updates.append((new_type, r["id"]))
         conn.executemany("UPDATE site_keywords SET priority=? WHERE id=?", updates)
     return recompute_site_scan_stats(scan_id)
+
+
+# ---------------- Users & Auth Sessions ----------------
+def get_user(username: str) -> Optional[Dict[str, Any]]:
+    u = (username or "").strip().lower()
+    if not u:
+        return None
+    with get_conn() as conn:
+        r = conn.execute(
+            "SELECT * FROM users WHERE LOWER(username)=?", (u,)
+        ).fetchone()
+        return dict(r) if r else None
+
+
+def update_user_password(username: str, new_password_hash: str) -> bool:
+    with get_conn() as conn:
+        cur = conn.execute(
+            "UPDATE users SET password_hash=?, updated_at=? WHERE username=?",
+            (new_password_hash, now_str(), username),
+        )
+        return cur.rowcount > 0
+
+
+def create_session(token: str, username: str, ttl_seconds: int) -> None:
+    now_ts = time.time()
+    expires_at = now_ts + max(300, int(ttl_seconds))
+    with get_conn() as conn:
+        conn.execute("DELETE FROM sessions WHERE expires_at < ?", (now_ts,))
+        conn.execute(
+            "INSERT INTO sessions (token, username, expires_at, created_at) VALUES (?, ?, ?, ?)",
+            (token, username, expires_at, now_str()),
+        )
+
+
+def get_session_user(token: str) -> Optional[Dict[str, Any]]:
+    if not token:
+        return None
+    now_ts = time.time()
+    with get_conn() as conn:
+        r = conn.execute(
+            """
+            SELECT s.token, s.expires_at, u.username, u.role, u.enabled
+            FROM sessions s
+            JOIN users u ON u.username = s.username
+            WHERE s.token=?
+            """,
+            (token,),
+        ).fetchone()
+        if not r:
+            return None
+        if r["expires_at"] < now_ts or not r["enabled"]:
+            conn.execute("DELETE FROM sessions WHERE token=?", (token,))
+            return None
+        return {"username": r["username"], "role": r["role"]}
+
+
+def delete_session(token: str) -> None:
+    if not token:
+        return
+    with get_conn() as conn:
+        conn.execute("DELETE FROM sessions WHERE token=?", (token,))
+
+
+def delete_user_sessions(username: str, keep_token: Optional[str] = None) -> None:
+    with get_conn() as conn:
+        if keep_token:
+            conn.execute(
+                "DELETE FROM sessions WHERE username=? AND token!=?",
+                (username, keep_token),
+            )
+        else:
+            conn.execute("DELETE FROM sessions WHERE username=?", (username,))

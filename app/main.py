@@ -7,12 +7,12 @@ import urllib.parse
 from contextlib import asynccontextmanager
 from typing import Any, Dict, List, Optional
 
-from fastapi import FastAPI, HTTPException, Query
-from fastapi.responses import FileResponse, Response, StreamingResponse
+from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from . import category_optimizer, db, excel_exporter, llm_advisor, runner, serp, site_scanner
+from . import auth, category_optimizer, db, excel_exporter, llm_advisor, runner, serp, site_scanner
 
 # Fix httpx URL parser crash on macOS when NO_PROXY contains unbracketed IPv6 "::1"
 for _env_k in ("NO_PROXY", "no_proxy"):
@@ -37,10 +37,33 @@ async def lifespan(app: FastAPI):
 app = FastAPI(title="SEO Keyword Radar", version="1.0.0", lifespan=lifespan)
 
 
+PUBLIC_PATHS = {
+    "/login",
+    "/api/health",
+    "/api/auth/login",
+    "/api/auth/logout",
+    "/api/auth/me",
+    "/favicon.ico",
+}
+
+
 @app.middleware("http")
-async def disable_static_cache(request, call_next):
+async def auth_and_cache_middleware(request: Request, call_next):
+    path = request.url.path
+    if path not in PUBLIC_PATHS:
+        token = auth.get_request_token(request)
+        user = db.get_session_user(token) if token else None
+        if not user:
+            if path.startswith("/api/"):
+                return JSONResponse(
+                    {"detail": "登录状态已失效，请重新登录", "code": "UNAUTHORIZED"},
+                    status_code=401,
+                )
+            return RedirectResponse("/login", status_code=302)
+        request.state.user = user
+
     resp = await call_next(request)
-    if request.url.path == "/" or request.url.path.startswith("/static/"):
+    if path in ("/", "/login") or path.startswith("/static/"):
         resp.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
         resp.headers["Pragma"] = "no-cache"
     return resp
@@ -50,6 +73,15 @@ app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
 
 # ---------------- Pydantic Models ----------------
+class LoginReq(BaseModel):
+    username: str = Field(..., min_length=1, max_length=64)
+    password: str = Field(..., min_length=1, max_length=128)
+    remember: bool = Field(default=True)
+
+
+class ChangePasswordReq(BaseModel):
+    old_password: str = Field(..., min_length=1, max_length=128)
+    new_password: str = Field(..., min_length=6, max_length=128)
 class TaskCreateReq(BaseModel):
     name: str = Field(..., min_length=1, max_length=120)
     target_url: str = Field(default="")
@@ -168,6 +200,78 @@ class ApplyCategoryAddsReq(BaseModel):
 
 
 # ---------------- Routes ----------------
+@app.get("/login")
+async def login_page(request: Request):
+    token = auth.get_request_token(request)
+    if token and db.get_session_user(token):
+        return RedirectResponse("/", status_code=302)
+    return FileResponse(os.path.join(STATIC_DIR, "login.html"))
+
+
+@app.post("/api/auth/login")
+async def api_login(req: LoginReq, request: Request):
+    ip = auth.get_client_ip(request)
+    allowed, wait_sec = auth.check_rate_limit(ip)
+    if not allowed:
+        raise HTTPException(429, f"尝试次数过多，请 {wait_sec} 秒后再试")
+
+    user = db.get_user(req.username)
+    if not user or not user.get("enabled") or not auth.verify_password(req.password, user["password_hash"]):
+        auth.record_login_failure(ip)
+        raise HTTPException(401, "账号或密码错误")
+
+    auth.clear_login_failures(ip)
+    ttl = auth.SESSION_TTL_REMEMBER if req.remember else auth.SESSION_TTL_SHORT
+    token = auth.generate_session_token()
+    db.create_session(token, user["username"], ttl_seconds=ttl)
+
+    resp = JSONResponse({"ok": True, "username": user["username"], "role": user["role"]})
+    resp.set_cookie(
+        key=auth.SESSION_COOKIE_NAME,
+        value=token,
+        max_age=ttl if req.remember else None,
+        httponly=True,
+        samesite="lax",
+        secure=auth.is_secure_request(request),
+        path="/",
+    )
+    return resp
+
+
+@app.post("/api/auth/logout")
+async def api_logout(request: Request):
+    token = auth.get_request_token(request)
+    if token:
+        db.delete_session(token)
+    resp = JSONResponse({"ok": True})
+    resp.delete_cookie(key=auth.SESSION_COOKIE_NAME, path="/")
+    return resp
+
+
+@app.get("/api/auth/me")
+async def api_auth_me(request: Request):
+    token = auth.get_request_token(request)
+    user = db.get_session_user(token) if token else None
+    if not user:
+        return {"authenticated": False}
+    return {"authenticated": True, "username": user["username"], "role": user["role"]}
+
+
+@app.post("/api/auth/change-password")
+async def api_change_password(req: ChangePasswordReq, request: Request):
+    token = auth.get_request_token(request)
+    sess = db.get_session_user(token) if token else None
+    if not sess:
+        raise HTTPException(401, "请先登录")
+    user = db.get_user(sess["username"])
+    if not user or not auth.verify_password(req.old_password, user["password_hash"]):
+        raise HTTPException(400, "原密码不正确")
+    new_hash = auth.hash_password(req.new_password)
+    db.update_user_password(user["username"], new_hash)
+    db.delete_user_sessions(user["username"], keep_token=token)
+    return {"ok": True, "message": "密码已修改"}
+
+
 @app.get("/")
 async def index():
     return FileResponse(os.path.join(STATIC_DIR, "index.html"))

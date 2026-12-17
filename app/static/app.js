@@ -62,6 +62,10 @@ async function api(url, opts = {}) {
     headers: { "Content-Type": "application/json", ...(opts.headers || {}) },
     ...opts,
   });
+  if (res.status === 401) {
+    window.location.href = "/login";
+    throw new Error("请重新登录");
+  }
   if (!res.ok) {
     let errText = `HTTP ${res.status}`;
     try {
@@ -2303,8 +2307,57 @@ function renderCategoryOptimizationReport(rec) {
   `;
 }
 
+// ---------------- Auth User Badge, Logout & Change Password ----------------
+async function loadCurrentUser() {
+  try {
+    const me = await api("/api/auth/me");
+    if (!me.authenticated) {
+      window.location.href = "/login";
+      return;
+    }
+    const nameEl = document.getElementById("current-username");
+    const avEl = document.getElementById("user-avatar");
+    if (nameEl) nameEl.textContent = me.username || "已登录";
+    if (avEl) avEl.textContent = (me.username || "U").slice(0, 1).toUpperCase();
+  } catch {}
+}
+
+async function logoutUser() {
+  try {
+    await fetch("/api/auth/logout", { method: "POST" });
+  } catch {}
+  window.location.href = "/login";
+}
+
+function openChangePwModal() {
+  document.getElementById("cp-old").value = "";
+  document.getElementById("cp-new").value = "";
+  document.getElementById("cp-confirm").value = "";
+  document.getElementById("change-pw-modal").classList.add("show");
+}
+
+document.getElementById("change-pw-form")?.addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const oldPw = document.getElementById("cp-old").value;
+  const newPw = document.getElementById("cp-new").value;
+  const confirmPw = document.getElementById("cp-confirm").value;
+  if (newPw.length < 6) return toast("新密码至少需要 6 位");
+  if (newPw !== confirmPw) return toast("两次输入的新密码不一致");
+  try {
+    await api("/api/auth/change-password", {
+      method: "POST",
+      body: JSON.stringify({ old_password: oldPw, new_password: newPw }),
+    });
+    closeModal("change-pw-modal");
+    toast("密码修改成功！");
+  } catch (err) {
+    toast("修改失败：" + err.message);
+  }
+});
+
 // Init
 (async function init() {
+  await loadCurrentUser();
   await loadProviders();
   await Promise.all([loadSettings(), loadTaskList(), loadMonitors(), loadSiteScans()]);
 })();

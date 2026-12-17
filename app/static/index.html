@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>SEO Keyword Radar — 全网关键词爬取与竞品对比系统</title>
-  <link rel="stylesheet" href="/static/styles.css?v=20261217c" />
+  <link rel="stylesheet" href="/static/styles.css?v=20261217d" />
 </head>
 <body>
   <aside class="sidebar">
@@ -37,6 +37,20 @@
     <div class="sidebar-history">
       <div class="sidebar-section-title">最近抓取任务</div>
       <div id="sidebar-task-list"></div>
+    </div>
+
+    <div class="sidebar-user">
+      <div class="sidebar-user-info">
+        <span class="sidebar-user-avatar" id="user-avatar">U</span>
+        <div>
+          <div class="sidebar-user-name" id="current-username">已登录</div>
+          <div class="sidebar-user-role">已授权成员</div>
+        </div>
+      </div>
+      <div class="sidebar-user-actions">
+        <button type="button" class="sidebar-user-btn" onclick="openChangePwModal()" title="修改密码">改密</button>
+        <button type="button" class="sidebar-user-btn danger" onclick="logoutUser()" title="退出登录">退出</button>
+      </div>
     </div>
   </aside>
 
@@ -802,7 +816,39 @@
     </div>
   </div>
 
+  <!-- MODAL: CHANGE PASSWORD -->
+  <div id="change-pw-modal" class="modal-backdrop" onclick="if(event.target===this)closeModal('change-pw-modal')">
+    <div class="modal-box" style="max-width:420px;">
+      <div class="modal-head">
+        <span>修改登录密码</span>
+        <button type="button" class="modal-close" onclick="closeModal('change-pw-modal')">×</button>
+      </div>
+      <div class="modal-body">
+        <form id="change-pw-form">
+          <div class="form-grid" style="grid-template-columns:1fr;">
+            <div class="form-group">
+              <label>当前原密码</label>
+              <input type="password" id="cp-old" placeholder="请输入原密码" required autocomplete="current-password" />
+            </div>
+            <div class="form-group">
+              <label>新密码 <span class="hint">至少 6 位</span></label>
+              <input type="password" id="cp-new" placeholder="请输入新密码" minlength="6" required autocomplete="new-password" />
+            </div>
+            <div class="form-group">
+              <label>确认新密码</label>
+              <input type="password" id="cp-confirm" placeholder="再次输入新密码" minlength="6" required autocomplete="new-password" />
+            </div>
+          </div>
+          <div class="btn-group" style="margin-top:14px;">
+            <button type="submit" class="btn btn-primary">确认修改</button>
+            <button type="button" class="btn btn-secondary" onclick="closeModal('change-pw-modal')">取消</button>
+          </div>
+        </form>
+      </div>
+    </div>
+  </div>
+
   <div id="toast" class="toast"></div>
-  <script src="/static/app.js?v=20261217c"></script>
+  <script src="/static/app.js?v=20261217d"></script>
 </body>
 </html>
