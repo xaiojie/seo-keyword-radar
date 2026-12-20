@@ -37,6 +37,7 @@ CATEGORY_SEED_PRESETS: Dict[str, List[str]] = {
     "文本与音频语音翻译": ["在线文本翻译", "音频翻译", "语音翻译转文字", "实时语音翻译"],
     "格式转换工具": ["Word转PDF", "PDF转Word", "PPT转PDF", "PDF转PPT", "图片转PDF"],
     "行业解决方案": ["短剧出海翻译配音", "跨境电商视频翻译", "游戏本地化翻译", "外贸文档翻译"],
+    "API开放平台与开发者文档": ["TTS语音合成API", "文字转语音API", "语音合成接口", "AI配音API", "翻译API接口"],
     "SEO评测与教程文章": ["PDF翻译排版错位怎么办", "视频去字幕不模糊方法", "PDF翻译软件哪个好用", "AI视频翻译软件推荐"],
     "首页与品牌总览": ["在线翻译", "AI翻译平台", "文档翻译软件", "视频翻译网站"],
 }
@@ -414,7 +415,9 @@ async def generate_category_optimization(
             "sub_category": p.get("sub_category", ""),
             "title": (p.get("title") or "")[:90],
             "meta_keywords": (p.get("meta_keywords") or "")[:140],
+            "meta_description": (p.get("meta_description") or "")[:150],
             "h1": (p.get("h1") or "")[:70],
+            "h2_list": (p.get("h2_list") or "")[:140],
             "issues": p.get("issues") or [],
         }
         for p in chosen_pages

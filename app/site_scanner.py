@@ -52,7 +52,8 @@ CONVERT_SLUGS = {
     "imagetopdf",
     "convert",
 }
-BRAND_HOME_SLUGS = {"", "home", "new-user", "openai", "plugin", "expert", "about", "price", "pricing", "vip"}
+API_SLUGS = {"openai", "open", "api", "openapi", "developer", "developers", "api-docs"}
+BRAND_HOME_SLUGS = {"", "home", "new-user", "plugin", "expert", "about", "price", "pricing", "vip"}
 
 SOLUTION_SUB_MAP = {
     "ai-short-drama": "短剧出海",
@@ -73,13 +74,15 @@ LANG_HINT_RE = re.compile(
 )
 FEATURE_HINT_RE = re.compile(
     r"(翻译器|去字幕|擦除|去水印|配音|人声分离|字幕提取|字幕翻译|双语字幕|保持排版|无损|扫描版|OCR|批量|"
-    r"转PDF|PDF转|Word转|PPT转|图片转|格式转换|压缩|合并|拆分|插件|API|免费在线|在线免费|无痕|一键|识图|拍照|"
+    r"转PDF|PDF转|Word转|PPT转|图片转|格式转换|压缩|合并|拆分|插件|API|TTS|语音合成|文字转语音|接口|SDK|"
+    r"开放平台|开发者文档|免费在线|在线免费|无痕|一键|识图|拍照|"
     r"语音识别|录音转文字|实时语音|同声传译|网页翻译|jpg翻译|png翻译|jpeg翻译|DOCX|XLSX|PPTX|双语对照)",
     re.I,
 )
 SCENARIO_HINT_RE = re.compile(
     r"(短剧|出海|跨境|电商|外贸|方案|游戏|漫剧|本地化|合同|论文|文献|科研|学术|医疗|法律|专利|金融|财报|"
-    r"音色克隆|字幕样式|抖音|小红书|独立站|视频号|企业|私有化|术语库|B站|油管|TikTok|YouTube|创作者|培训)",
+    r"音色克隆|字幕样式|抖音|小红书|独立站|视频号|企业|私有化|术语库|B站|油管|TikTok|YouTube|创作者|培训|"
+    r"开发者|服务端调用|接口接入|开放生态)",
     re.I,
 )
 HOWTO_HINT_RE = re.compile(
@@ -196,6 +199,12 @@ def parse_page_seo(url: str, status: int, html: str) -> Dict[str, Any]:
             issues.append("缺H1")
         if not canonical:
             issues.append("缺Canonical")
+        if category == "API开放平台与开发者文档" and meta_kw:
+            low_mk = meta_kw.lower()
+            if not any(tok in low_mk for tok in ("api", "tts", "语音合成", "接口", "开发者", "开放平台", "sdk")):
+                issues.append("Meta关键词与API业务不匹配")
+            if "百度翻译" in meta_kw:
+                issues.append("Meta含竞品词(百度翻译)")
 
     return {
         "url": url,
@@ -256,11 +265,15 @@ def classify_page(path: str, title: str, meta_kw: str, h1: str) -> Tuple[str, st
         return "首页与品牌总览", "翻译频道落地页"
 
     # 4. /home/* core routes
+    if p0 in API_SLUGS:
+        return "API开放平台与开发者文档", "API开发者文档"
     if p0 == "home":
+        if p1 in API_SLUGS:
+            sub_api = "API开发者文档 / TTS语音合成接口" if p1 == "openai" else "API开发者文档"
+            return "API开放平台与开发者文档", sub_api
         if not p1 or p1 in BRAND_HOME_SLUGS:
             sub_map = {
                 "": "主站工作台",
-                "openai": "AI 助手/对话",
                 "plugin": "浏览器插件",
                 "expert": "人工/专家翻译",
             }
@@ -307,6 +320,8 @@ def classify_page(path: str, title: str, meta_kw: str, h1: str) -> Tuple[str, st
 
     # Generic semantic fallback (also works for non-fanyiyun websites)
     text_blob = f"{title} {meta_kw} {h1}"
+    if "开发者文档" in text_blob or "开放接口" in text_blob or "api" in title.lower():
+        return "API开放平台与开发者文档", "通用识别"
     if "视频" in text_blob or "字幕" in text_blob or "配音" in text_blob:
         return "视频翻译与AI视频", "通用识别"
     if "pdf" in text_blob.lower() or "文档" in text_blob or "word" in text_blob.lower():
@@ -708,6 +723,7 @@ async def run_full_site_scan(
     # Category priority tie-breaker: prefer specific business categories over generic fallback
     cat_priority_bonus = {
         "首页与品牌总览": 0.4,
+        "API开放平台与开发者文档": 1.15,
         "视频翻译与AI视频": 1.0,
         "文档与PDF翻译": 1.0,
         "图片与图文翻译": 1.0,
